@@ -63,8 +63,8 @@ means the tree really changed.
 
 ```
 node tests/assignment1.test.js          # 26 checks: solver, topology, flow, story
-node tests/accounts.test.js             # 30 checks: saved circuits, guest mode, curve freeze
-python3 tests/browser_check.py          # 38 checks against dist/
+node tests/accounts.test.js             # 50 checks: saved circuits, local accounts, admin, curve freeze
+python3 tests/browser_check.py          # 53 checks against dist/
 CL_LIVE=https://mallaiahk764-glitch.github.io/circuitlens/ python3 tests/browser_check.py
 ```
 
@@ -96,6 +96,30 @@ clean guest experience and says so once in the ribbon.
   reaches the screen, which is what makes saving automatic.
 - Admin is `ADMIN_EMAILS` in `src/auth.js` (currently mallaiahk764@gmail.com).
   It only controls the interface; the Firestore rules are what protect data.
+
+## Local accounts (work today, no setup)
+
+The sign-in sheet has two paths:
+
+- **Email + password** — registers on the spot, works with no Firebase project.
+  The password is never stored: only a random 16-byte salt and
+  SHA-256(salt + password) via WebCrypto, in `localStorage` under
+  `cl_accounts_v1`. A session token (`cl_session_v1`) survives a reload.
+  `changePassword()` exists so a forgotten password is recoverable.
+- **Continue with Google** — needs `auth/FIREBASE_SETUP.md`; until then it says
+  so instead of failing silently.
+
+`mallaiahk764@gmail.com` is in `ADMIN_EMAILS` (`src/auth.js`), so registering
+with that address immediately yields the gold **ADMIN** badge and the dashboard
+admin panel, which lists the device's accounts and can reset their passwords.
+
+Limits, stated plainly: these accounts live in one browser. Another device is a
+different account list, and the admin cannot see another person's library. Both
+limits disappear once Firebase is configured — the same admin email then applies
+to the cloud library too.
+
+Local mutations publish through `CL.auth.onChange()`; without it, signing out
+repointed nothing and the header kept the old name (that was a real bug).
 
 ## Speed
 
