@@ -528,6 +528,57 @@ def main():
                                                        return r.right <= innerWidth + 1 && r.left >= -1; })() })""")
         check('a phone page does not scroll sideways', phone['scroll'] <= phone['doc'] + 1, phone)
         check('the tutor handle is reachable on a phone', phone['tab'])
+
+        # ---- the shared key must not open a dialog on page load ------------
+        # tutor.js asks CL.ui whether the shared key is spendable just to word
+        # its empty state. That check must be pure: an earlier version called
+        # spendAi() there, and merely loading the page threw the sign-in sheet
+        # over the whole simulator.
+        pg.set_viewport_size({'width': 1500, 'height': 950})
+        pg.evaluate("() => { localStorage.clear(); }")
+        pg.reload(wait_until='load')
+        pg.wait_for_timeout(2200)
+        load_state = pg.evaluate("""() => ({
+          sheet: document.querySelector('#authBack').classList.contains('open'),
+          drawer: document.querySelector('#tutorDrawer').classList.contains('open'),
+          aiState: (document.querySelector('#aiState') || {}).textContent || ''
+        })""")
+        check('loading the page does not open the sign-in sheet', load_state['sheet'] is False)
+        check('loading the page does not open the tutor', load_state['drawer'] is False)
+        check('the AI state line says what will be spent', len(load_state['aiState']) > 20, load_state['aiState'][:60])
+
+        # The spend gate itself: a guest must be refused without a request.
+        gate = pg.evaluate("""() => ({
+          hasShared: !!(window.CL_DEFAULT_KEY),
+          blockedGuest: CL.ui.aiBlocked(),
+          cap: CL.ui.capLeft()
+        })""")
+        if not gate['hasShared']:
+          check('a keyless build has no shared key to guard', gate['blockedGuest'] == '', gate['blockedGuest'])
+          check('a keyless build still simulates', pg.evaluate("() => !!CL.ui.State.reading"))
+        else:
+          check('a guest is blocked from the shared key', gate['blockedGuest'] == 'signin', gate['blockedGuest'])
+          check('the shared key starts with a full daily allowance', gate['cap'] > 0, gate['cap'])
+          # exhaust it and confirm the reason changes, without any network call
+          pg.evaluate("""() => { const d = new Date().toISOString().slice(0,10);
+            CL.auth.register('gate@test.dev','testpass123','Gate');
+            localStorage.setItem('cl_ai_day', JSON.stringify({day:d, used:999})); }""")
+          pg.wait_for_timeout(1200)
+          after = pg.evaluate("() => CL.ui.aiBlocked()")
+          check('a used-up allowance blocks even a signed-in student', after == 'cap', after)
+          # A student's own key must bypass both rules.
+          own = pg.evaluate("""() => {
+            localStorage.setItem('cl_key','sk-ant-OWNKEYabcdefghijklmnopqrst');
+            CL.ui.State.key = 'sk-ant-OWNKEYabcdefghijklmnopqrst';
+            return { blocked: CL.ui.aiBlocked(), usingShared: CL.ui.usingDefaultKey() };
+          }""")
+          check('a student key bypasses the shared-key rules',
+                own['blocked'] == '' and own['usingShared'] is False, json.dumps(own))
+        pg.evaluate("() => { localStorage.clear(); }")
+        pg.reload(wait_until='load')
+        pg.wait_for_timeout(1800)
+        pg.evaluate('(c) => CL.ui.adopt(c)', CIRC)
+        pg.wait_for_timeout(1200)
         b.close()
     if srv: srv.shutdown()
     print('browser tier: ' + ('FAIL' if fails else 'all pass'))
