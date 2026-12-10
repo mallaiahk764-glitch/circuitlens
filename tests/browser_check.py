@@ -351,6 +351,110 @@ def main():
         # page to prove the hot path is no longer the slow one.
         check('the transfer curve solves in under 150 ms', speed < 150, num(speed, 1))
 
+        # ---- local accounts: register, sign in, admin, persistence ----------
+        # This is the path the owner actually uses, so it is driven through the
+        # real DOM (type into the form, click submit), not through the API.
+        acct = pg.evaluate("""async () => {
+          localStorage.clear();
+          CL.auth.continueAsGuest();
+          CL.accounts.openSheet('register');
+          const shown = {
+            title: document.querySelector('#authTitle').textContent,
+            nameShown: !document.querySelector('#nameFld').hidden,
+            confirmShown: !document.querySelector('#pass2Fld').hidden,
+            submit: document.querySelector('#authSubmit').textContent
+          };
+          document.querySelector('#acctName').value = 'Mallaiah';
+          document.querySelector('#acctEmail').value = 'mallaiahk764@gmail.com';
+          document.querySelector('#acctPass').value = 'circuit123';
+          document.querySelector('#acctPass2').value = 'circuit123';
+          document.querySelector('#authForm').dispatchEvent(new Event('submit', {cancelable: true}));
+          await new Promise((r) => setTimeout(r, 900));
+          return Object.assign(shown, {
+            closed: !document.querySelector('#authBack').classList.contains('open'),
+            name: document.querySelector('#acctNm').textContent,
+            badgeShown: !document.querySelector('#acctBadge').hidden,
+            isAdmin: CL.auth.state().isAdmin,
+            mode: CL.auth.state().mode
+          });
+        }""")
+        check('the register form asks for a name and a confirmation',
+              acct['nameShown'] and acct['confirmShown'])
+        check('registering from the form signs the user in', acct['mode'] == 'signed-in', acct['mode'])
+        check('the header shows the account name', acct['name'] == 'Mallaiah', acct['name'])
+        check('the admin email gets the Admin badge', acct['badgeShown'] and acct['isAdmin'])
+
+        # A reload must keep the session (the token is stored, the password is not).
+        pg.reload(wait_until='load')
+        pg.wait_for_timeout(1800)
+        reloaded = pg.evaluate("""() => ({
+          name: document.querySelector('#acctNm').textContent,
+          badge: !document.querySelector('#acctBadge').hidden,
+          mode: CL.auth.state().mode
+        })""")
+        check('the session survives a reload', reloaded['mode'] == 'signed-in' and reloaded['badge'])
+        check('and the password is not in storage',
+              'circuit123' not in pg.evaluate('() => JSON.stringify(localStorage)'))
+
+        # Wrong password must be refused with the form still open.
+        wrong = pg.evaluate("""async () => {
+          await CL.auth.signOut();
+          CL.accounts.openSheet('signin');
+          document.querySelector('#acctEmail').value = 'mallaiahk764@gmail.com';
+          document.querySelector('#acctPass').value = 'notthepassword';
+          document.querySelector('#authForm').dispatchEvent(new Event('submit', {cancelable: true}));
+          await new Promise((r) => setTimeout(r, 800));
+          return { err: document.querySelector('#authErr').textContent,
+                   open: document.querySelector('#authBack').classList.contains('open') };
+        }""")
+        check('a wrong password is refused with a message', bool(wrong['err']), wrong['err'])
+        check('and the sheet stays open to try again', wrong['open'])
+
+        # The admin panel lists accounts and offers a reset.
+        adm = pg.evaluate("""async () => {
+          await CL.auth.signInLocal('mallaiahk764@gmail.com', 'circuit123');
+          CL.accounts.openDash();
+          return { shown: !document.querySelector('#adminBox').hidden,
+                   rows: document.querySelectorAll('.acct-row').length,
+                   reset: !!Array.from(document.querySelectorAll('.acct-row button'))
+                             .find((b) => /reset/i.test(b.textContent)) };
+        }""")
+        check('the admin panel is visible to the admin', adm['shown'])
+        check('the admin panel lists the account', adm['rows'] >= 1, adm['rows'])
+        check('the admin can reset a password', adm['reset'])
+        pg.evaluate('() => CL.accounts.closeDash()')
+
+        # A guest still gets in with no account at all.
+        guest2 = pg.evaluate("""async () => {
+          CL.accounts.openDash();
+          await CL.auth.signOut();
+          CL.accounts.renderDash();
+          const st = CL.auth.state();
+          const stillWorks = !!CL.ui && !!CL.solver && !!CL.library.byId('half-wave');
+          const header = document.querySelector('#acctNm').textContent;
+          CL.accounts.closeDash();
+          return { guest: st.guest, mode: st.mode, lib: CL.library.all().length,
+                   badge: !document.querySelector('#acctBadge').hidden,
+                   header: header, stillWorks: stillWorks,
+                   adminHidden: document.querySelector('#adminBox').hidden };
+        }""")
+        check('signing out returns to a guest session', guest2['guest'], guest2['mode'])
+        check('the admin badge disappears on sign-out', guest2['badge'] is False)
+        check('the header offers Sign in again', 'Sign in' in guest2['header'], guest2['header'])
+        check('the admin panel is hidden for guests', guest2['adminHidden'])
+        # The library is 9 hand-written circuits (not 47 — that count was a
+        # guess and it made this check fail for the wrong reason).
+        check('a guest still has the whole library and a working solver',
+              guest2['lib'] == 9 and guest2['stillWorks'], guest2['lib'])
+        # The account block cleared storage, which also cleared the adopted
+        # circuit the checks below rely on. Put the circuit back rather than
+        # relying on luck: reload, then adopt it again.
+        pg.evaluate('() => { localStorage.clear(); }')
+        pg.reload(wait_until='load')
+        pg.wait_for_timeout(1800)
+        pg.evaluate('(c) => CL.ui.adopt(c)', CIRC)
+        pg.wait_for_timeout(1200)
+
         # ---- the page must be the BUILT page, not the source template -------
         # A deploy once published dev/index.html to the site root: it loaded,
         # showed no errors, and was an empty shell because /src/*.js 404s under
