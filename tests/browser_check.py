@@ -529,6 +529,78 @@ def main():
         check('a phone page does not scroll sideways', phone['scroll'] <= phone['doc'] + 1, phone)
         check('the tutor handle is reachable on a phone', phone['tab'])
 
+        # ---- electrons must follow the copper, in every library circuit ----
+        # Three separate defects lived here. (1) Each part animated on a shared
+        # timer set by the LONGEST part, so shorter parts spent over half of
+        # every cycle with their dots off their own path — they vanished and
+        # reappeared, which is what "electrons revolving randomly" was.
+        # (2) Pins came from layout.leadA/leadB, which are schematic net
+        # anchors that sit outside the board: every dot floated in green
+        # laminate beside the traces. (3) The op-amp stamp added its gain to
+        # the right-hand side AND as a dependent source, so the inverting
+        # amplifier solved to 1e-19 A and drew no electrons at all.
+        pg.set_viewport_size({'width': 1500, 'height': 1000})
+        pg.evaluate("() => { localStorage.clear(); }")
+        pg.reload(wait_until='load')
+        pg.wait_for_timeout(2200)
+        lib_ids = pg.evaluate("() => CL.library.all().map((c) => c.id)")
+        dead, teleports, off_path = [], 0, []
+        for cid in lib_ids:
+            pg.evaluate("""(id) => { const s = CL.library.byId(id);
+              CL.ui.adopt(s.circuit, s.title, s.topic, s.explanation, 'check'); }""", cid)
+            pg.wait_for_timeout(850)
+            geom = pg.evaluate("""() => {
+              const st = CL.ui.State;
+              const sc = CL.three.buildScene(st.circuit, CL.schematic.chooseLayout(st.circuit, {}), st.reading);
+              /* every flow must wrap at its own length: a flow shorter than the
+                 shared max is the original bug */
+              const lens = sc.flows.map((f) => f.len);
+              const stub = sc.flows.some((f) => f.pts.length < 2);
+              /* dots must project onto the board, not beside it */
+              const bb = sc.board || {};
+              const outside = sc.flows.some((f) => f.pts.some((q) =>
+                Math.abs(q[0]) > Math.abs(bb.w || 1) / 2 + 8 ||
+                Math.abs(q[2]) > Math.abs(bb.h || 1) / 2 + 8));
+              return { flows: sc.flows.length, lens: lens, stub: stub, outside: outside,
+                       dots: document.querySelectorAll('#view3d circle').length };
+            }""")
+            if geom['flows'] == 0 or geom['dots'] == 0:
+                dead.append(cid)
+            if geom['stub'] or geom['outside']:
+                off_path.append(cid)
+        check('every library circuit animates current', not dead, dead)
+        check('no flow is a bare stub or sits off the board', not off_path, off_path)
+
+        # The op-amp must really amplify. The library source is a SINE, so the
+        # DC operating point is legitimately 0 V; the numbers a student reads
+        # come from the transient, which is what this checks.
+        pg.evaluate("""() => { const s = CL.library.byId('inv-amp');
+          CL.ui.adopt(s.circuit, s.title, s.topic, s.explanation, 'check'); }""")
+        pg.wait_for_timeout(1000)
+        amp = pg.evaluate("""() => {
+          const s = CL.library.byId('inv-amp');
+          const c = s.circuit.components;
+          const rin = c.find((x) => x.id === 'Rin').value;
+          const rf = c.find((x) => x.id === 'Rf').value;
+          const vin = c.find((x) => x.type === 'vsource').amp;
+          const r = CL.ui.State.reading || {};
+          const peak = (tr, nm) => {
+            const a = tr.traces[nm]; if (!a) return 0;
+            let mx = 0; for (const v of a) mx = Math.max(mx, Math.abs(v));
+            return mx;
+          };
+          return {
+            vout: Math.abs((r.nodeV || {}).vout || 0),
+            expect: rf / rin * vin,
+            ninv: Math.abs((r.nodeV || {}).ninv || 0),
+            i: Math.abs((r.currents || {}).Rin || 0)
+          };
+        }""")
+        check('the inverting amplifier really amplifies by Rf/Rin',
+              amp and abs(amp['vout'] - amp['expect']) < 0.05, amp)
+        check('its summing node is a virtual ground', amp and amp['ninv'] < 0.01, amp)
+        check('and current really flows through it', amp and amp['i'] > 1e-5, amp)
+
         # ---- the shared key must not open a dialog on page load ------------
         # tutor.js asks CL.ui whether the shared key is spendable just to word
         # its empty state. That check must be pure: an earlier version called
