@@ -25,7 +25,7 @@ ALL = ['dist/index.html', 'BUILD.md'] + [
     'src/' + n + '.js' for n in ('solver', 'netlist', 'flow', 'schematic',
                                  'three', 'plot', 'analyses', 'library', 'ai',
                                  'store', 'auth', 'accounts', 'ui')
-] + ['src/app.css', 'auth/FIREBASE_SETUP.md'] + [
+] + ['src/app.css', 'docs/google-sign-in.md'] + [
     'tests/' + n for n in ('nodal_audit.test.js', 'assignment1.test.js',
                            'accounts.test.js', 'browser_check.py')
 ] + ['tools/build.py', 'tools/inline.py', 'tools/publish.py']
