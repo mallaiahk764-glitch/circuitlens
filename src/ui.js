@@ -363,9 +363,19 @@
       return;
     }
     const live = annotateAc(op);
-    if (!live) { State.reading = op; renderReadingCards(op); return; }
-    // AC/transient circuit: show steady-state peaks, not the t=0 snapshot
+    if (!live) {
+      State.reading = op;
+      renderReadingCards(op);
+      State.steady = null;
+      drawTable();
+      return;
+    }
+    /* A driven circuit must never be reported as a t=0 snapshot: a square or
+       sine source sits at 0 V at t=0, so every current and every power in the
+       table came out as 0 mA / 0 µW while the node cards showed hundreds of
+       volts. Hand the transient's own operating point to the table instead. */
     State.reading = live.op;
+    State.steady = live;
     let html = '';
     for (const [n, v] of live.nodes) {
       html += `<div class="rd"><span class="rd-n">${esc(n)}</span>
@@ -414,8 +424,33 @@
       const ref = comp.value !== undefined ? Math.abs(comp.value) : (comp.vbr ? Math.abs(comp.vbr) : 1);
       powers.push([id, mx * mx * (comp.type === 'resistor' || comp.type === 'pot' ? ref : 0.7 * ref)]);
     }
+    /* currents and powers at the same instant the node peaks were measured */
+    const currents = {};
+    for (const id in (tr.cur || {})) {
+      const a = tr.cur[id];
+      if (!a) continue;
+      let mx = 0;
+      for (let i = from; i < n; i++) { const v = Math.abs(a[i]); if (v > mx) mx = v; }
+      currents[id.replace(/:rs$/, '')] = mx;
+    }
+    const power = {};
+    for (const c of comps) {
+      if (!c.from || !c.to) continue;
+      const i = currents[c.id];
+      const v = tr.traces && (c.type === 'resistor')
+        ? Math.abs((tr.traces[c.from] ? tr.traces[c.from][n - 1] : 0) - (tr.traces[c.to] ? tr.traces[c.to][n - 1] : 0))
+        : 0;
+      if (i !== undefined) power[c.id] = c.type === 'resistor' ? i * i * Math.abs(c.value || 0) : Math.abs(i * (op.nodeV[c.from] || 0));
+    }
     powers.sort((x, y) => y[1] - x[1]);
-    return { op: op, nodes: nodes.slice(0, 4), powers: powers.slice(0, 2) };
+    const steadyOp = {
+      ok: true,
+      nodeV: Object.assign({}, op.nodeV),
+      currents: Object.assign({}, op.currents, currents),
+      power: Object.assign({}, op.power, power),
+      steady: true
+    };
+    return { op: steadyOp, nodes: nodes.slice(0, 4), powers: powers.slice(0, 2) };
   }
 
   function renderReadingCards(op) {
@@ -469,8 +504,65 @@
     if (!n) host.innerHTML = `<div class="empty">No characteristic curve applies to this particular diagram.</div>`;
   }
 
+  /* The prose is written by a model; the schematic is solved by us. When the
+     two disagree the student is left reading a sentence that describes a
+     different circuit — "a 5 V DC source ... a 10 mA current source" printed
+     directly above a 10 V square source and a 10 A source. Reconcile the text
+     against the netlist before it is shown. */
+  const fmtEng = (v, u) => (CL.schematic && CL.schematic.fmtEng ? CL.schematic.fmtEng(v, u) : v + u);
+
+  function reconcileExplanation(e) {
+    if (!e) return e;
+    const comps = (State.circuit && State.circuit.components) || [];
+    const src = comps.find((c) => c.type === 'vsource' || c.type === 'isource');
+    if (!src) return e;
+
+    const isV = src.type === 'vsource';
+    const mag = Math.abs(src.value !== undefined ? src.value : src.amp) || 0;
+    const wave = (src.wave || 'dc');
+    const truth = `${fmtEng(mag, isV ? 'V' : 'A')} ${wave === 'dc' ? 'DC' : wave + ' ' + fmtEng(src.freq || 50, 'Hz')}`;
+
+    /* a sentence claiming a different magnitude or waveform is a lie about the
+       circuit on screen; drop those sentences rather than rewrite them */
+    const conflicts = (text) => {
+      const t = String(text || '');
+      const numbers = t.match(/(\d+(?:\.\d+)?)\s*(k|M)?\s*(V|A|mA|V DC|amp|volt)/gi) || [];
+      for (const m of numbers) {
+        const n = parseFloat(m);
+        if (!isFinite(n)) continue;
+        if (Math.abs(n - mag) / Math.max(mag, 1e-12) > 0.02) return true;   // wrong magnitude
+      }
+      if (/square/i.test(t) && wave !== 'square') return true;
+      if (/sine|sinusoid/i.test(t) && wave !== 'sine') return true;
+      if (/\bDC\b/.test(t) && wave !== 'dc' && /source/i.test(t)) return true;
+      return false;
+    };
+
+    const out = Object.assign({}, e);
+    if (Array.isArray(e.working)) {
+      const kept = e.working.filter((line) => !conflicts(line));
+      if (kept.length !== e.working.length) {
+        out.working = kept;
+        out.reconciled = true;
+      }
+    }
+    if (!out.working || !out.working.length) {
+      /* everything contradicted the netlist: replace it with the truth */
+      const others = comps.filter((c) => c !== src);
+      out.working = [
+        `The ${isV ? 'voltage' : 'current'} source ${src.id} drives the circuit with ${truth}.`,
+        others.length
+          ? `Its ${others.length} other part${others.length > 1 ? 's' : ''} form the network it works into: ${others.map((c) => c.id).join(', ')}.`
+          : 'It is the only part in the loop.',
+        'Every reading below comes from solving that network, not from the photo caption.'
+      ];
+      out.reconciled = true;
+    }
+    return out;
+  }
+
   function drawExplanation() {
-    const e = State.explanation;
+    const e = reconcileExplanation(State.explanation);
     const host = $('#explain');
     if (!e) {
       host.innerHTML = `<div class="empty">Use the <b>Explain deeper</b> button to generate a step-by-step walkthrough.</div>`;
@@ -490,7 +582,10 @@
     if (e.examTip) html += `<div class="tip"><b>Exam tip:</b> ${esc(e.examTip)}</div>`;
     host.innerHTML = html;
     const srcEl = $('#explainSrc');
-    if (srcEl) srcEl.textContent = State.source ? State.source : 'step by step';
+    if (srcEl) {
+      srcEl.textContent = (State.source ? State.source : 'step by step') +
+        (e && e.reconciled ? ' \u2014 corrected to match the schematic' : '');
+    }
   }
 
   function drawTable() {
