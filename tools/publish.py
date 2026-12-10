@@ -20,10 +20,10 @@ API = 'https://api.github.com/repos/' + REPO + '/contents/'
 ALL = ['dist/index.html', 'index.html', 'BUILD.md'] + [
     'src/' + n + '.js' for n in ('solver', 'netlist', 'flow', 'schematic',
                                  'three', 'plot', 'analyses', 'library', 'ai',
-                                 'ui')
-] + ['src/app.css'] + [
+                                 'store', 'auth', 'accounts', 'ui')
+] + ['src/app.css', 'auth/FIREBASE_SETUP.md'] + [
     'tests/' + n for n in ('nodal_audit.test.js', 'assignment1.test.js',
-                           'browser_check.py')
+                           'accounts.test.js', 'browser_check.py')
 ] + ['tools/build.py', 'tools/inline.py', 'tools/publish.py']
 
 
