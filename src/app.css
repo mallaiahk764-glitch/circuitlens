@@ -462,3 +462,145 @@ td.small { font-size: 11.5px; color: var(--ink-3); }
 .acct-row .acct-who { flex: 1; color: var(--ink-2); }
 .acct-who.muted { color: var(--ink-3); }
 .admin-fine { font-size: 11.5px !important; color: var(--ink-3) !important; margin-top: 6px !important; }
+
+/* ================================ tutor ================================ */
+.tutor-fab {
+  position: fixed; right: 20px; bottom: 22px; z-index: 70; width: 52px; height: 52px;
+  /* When the drawer is open the button slides to the drawer's header: parked
+     over the send button it silently ate every click (found by a real click
+     test, not by looking at a screenshot). */
+  border-radius: 50%; border: 1px solid #2b9dc4; cursor: pointer;
+  background: linear-gradient(160deg, #1c7fa1, #0f4a5f); color: #d8f6ff;
+  display: grid; place-items: center; box-shadow: 0 10px 28px rgba(0,0,0,.45), 0 0 0 0 rgba(76,201,240,.5);
+  transition: transform .16s, box-shadow .16s, background .16s;
+}
+.tutor-fab:hover { transform: translateY(-2px); background: linear-gradient(160deg, #2292b8, #135c75); }
+.tutor-fab.active {
+  background: linear-gradient(160deg, #12303f, #0e2029); border-color: #2b4152;
+  color: #93aabb;
+  bottom: auto; top: 10px; right: 12px; width: 34px; height: 34px; z-index: 71;
+  box-shadow: none;
+}
+.tutor-fab.active svg { width: 15px; height: 15px; }
+.tutor-fab.active:hover { transform: none; }
+.tutor-fab .tutor-fab-dot {
+  position: absolute; top: 3px; right: 3px; width: 11px; height: 11px; border-radius: 50%;
+  background: var(--amber); border: 2px solid #0b1119;
+}
+.tutor-fab .tutor-fab-dot[hidden] { display: none; }
+
+.tutor-drawer {
+  position: fixed; right: 0; top: 0; bottom: 0; width: min(430px, 100vw); z-index: 69;
+  background: linear-gradient(180deg, #0e1620, #0a0f15);
+  border-left: 1px solid var(--line); box-shadow: -18px 0 50px rgba(0,0,0,.5);
+  display: flex; flex-direction: column;
+  transform: translateX(102%); transition: transform .26s cubic-bezier(.22,.7,.3,1);
+  padding-bottom: env(safe-area-inset-bottom, 0);
+}
+.tutor-drawer.open { transform: translateX(0); }
+
+.tutor-head {
+  display: flex; align-items: center; gap: 10px; padding: 13px 14px;
+  border-bottom: 1px solid var(--line-soft); flex: none;
+}
+.tutor-title { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.tutor-title b { font-size: 14px; letter-spacing: -.1px; }
+.tutor-title span { font-size: 11px; color: var(--ink-3); overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; }
+.tutor-head-btns { display: flex; gap: 6px; }
+
+.tutor-key { display: flex; gap: 6px; padding: 10px 14px; border-bottom: 1px solid var(--line-soft); }
+.tutor-key[hidden] { display: none; }
+.tutor-key input { flex: 1; background: #0a1017; border: 1px solid var(--line); border-radius: 8px;
+  padding: 8px 10px; color: var(--ink); font: inherit; font-size: 12.5px; }
+
+.tutor-log {
+  flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 12px;
+  scrollbar-width: thin;
+}
+.tutor-log::-webkit-scrollbar { width: 7px; }
+.tutor-log::-webkit-scrollbar-thumb { background: #1b2a37; border-radius: 4px; }
+
+.tutor-empty { color: var(--ink-2); font-size: 13px; line-height: 1.55; }
+.tutor-empty b { display: block; color: var(--ink); font-size: 13.5px; margin-bottom: 4px; }
+.tutor-empty p { margin: 0; color: var(--ink-3); font-size: 12.5px; }
+
+.msg { display: flex; }
+.msg.user { justify-content: flex-end; }
+.msg .bubble {
+  max-width: 92%; border-radius: 13px; padding: 9px 12px; font-size: 13.2px; line-height: 1.62;
+  overflow-wrap: anywhere;
+}
+.msg.user .bubble {
+  background: linear-gradient(180deg, #1b6f8b, #145a72); color: #eafaff;
+  border-bottom-right-radius: 5px;
+}
+.msg.bot .bubble {
+  background: #131e28; border: 1px solid var(--line-soft); color: var(--ink-2);
+  border-bottom-left-radius: 5px;
+}
+.msg.bot .bubble.streaming::after {
+  content: "▍"; color: var(--cyan); animation: blink 1s steps(2) infinite; margin-left: 1px;
+}
+@keyframes blink { 50% { opacity: 0; } }
+.msg .bubble p { margin: 0 0 8px; }
+.msg .bubble p:last-child { margin-bottom: 0; }
+.msg .bubble ul { margin: 0 0 8px; padding-left: 18px; }
+.msg .bubble li { margin-bottom: 4px; }
+.msg .bubble code { background: #0a1017; border-radius: 4px; padding: 1px 4px;
+  font-family: ui-monospace, monospace; font-size: 12px; color: #9fe8ff; }
+.msg .bubble b { color: var(--ink); }
+.msg.bot .bubble.err {
+  background: rgba(255,107,107,.08); border-color: rgba(255,107,107,.3); color: #ffc9c9;
+}
+
+.tutor-suggest { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 14px 10px; }
+.tutor-suggest:empty { display: none; }
+.tutor-suggest .chip {
+  background: #101a24; border: 1px solid var(--line); border-radius: 999px;
+  color: var(--ink-2); font: inherit; font-size: 11.5px; padding: 6px 11px; cursor: pointer;
+  max-width: 100%; text-align: left;
+}
+.tutor-suggest .chip:hover { border-color: var(--cyan-dim); color: var(--cyan); background: #13232f; }
+
+.tutor-ask {
+  display: flex; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--line-soft);
+  align-items: flex-end; flex: none;
+}
+.tutor-ask textarea {
+  flex: 1; resize: none; background: #0a1017; border: 1px solid var(--line); border-radius: 11px;
+  padding: 10px 12px; color: var(--ink); font: inherit; font-size: 13.2px; line-height: 1.5;
+  max-height: 140px;
+}
+.tutor-ask textarea:focus { outline: none; border-color: var(--cyan-dim); box-shadow: 0 0 0 3px rgba(76,201,240,.12); }
+.tutor-send {
+  flex: none; width: 40px; height: 40px; border-radius: 11px; cursor: pointer;
+  border: 1px solid #2b9dc4; background: linear-gradient(180deg, #1c7fa1, #145d77);
+  color: #eafaff; display: grid; place-items: center;
+}
+.tutor-send:hover { background: linear-gradient(180deg, #2192b8, #176b89); }
+.tutor-send[disabled] { opacity: .5; cursor: default; }
+.tutor-foot { padding: 0 14px 12px; font-size: 10.5px; color: var(--ink-3); line-height: 1.45; }
+
+/* Keep the page readable beside the drawer instead of hidden under it. */
+@media (min-width: 1100px) {
+  body.tutor-open .wrap { margin-right: 430px; max-width: none; }
+}
+@media (max-width: 640px) {
+  .tutor-drawer { width: 100vw; }
+  .tutor-fab { right: 14px; bottom: 14px; width: 48px; height: 48px; }
+}
+
+/* per-reading "ask about this" — the card is a column, so the chip is
+   absolutely positioned in the top-right corner rather than flexed */
+.rd { position: relative; }
+.rd-ask {
+  position: absolute; top: 5px; right: 5px; width: 16px; height: 16px; border-radius: 50%;
+  border: 1px solid #274257; background: #0e1a24; color: #6f8499;
+  font: inherit; font-size: 10px; font-weight: 700; line-height: 1; cursor: pointer;
+  display: grid; place-items: center; padding: 0; transition: all .14s; opacity: 0;
+}
+.rd:hover .rd-ask, .rd-ask:focus-visible { opacity: 1; }
+/* no hover on touch screens: show the chip outright, and give it a thumb-sized target */
+@media (hover: none) { .rd-ask { opacity: 1; width: 26px; height: 26px; font-size: 12px; } }
+.rd-ask:hover { border-color: var(--cyan); color: var(--cyan); background: #13232f; }
