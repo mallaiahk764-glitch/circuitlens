@@ -1,6 +1,6 @@
 import base64,gzip,os,re,subprocess
 SRC='/home/user/circuit-lens'
-order=['solver','netlist','flow','schematic','three','plot','analyses','library','ai','store','auth','accounts','ui']
+order=['solver','netlist','flow','schematic','three','plot','analyses','library','ai','store','auth','accounts','tutor','ui']
 js=b''
 for n in order:
     js += open(f'/tmp/min3/{n}.js','rb').read() + b'\n'
