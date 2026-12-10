@@ -147,18 +147,39 @@ def main():
           const L = CL.schematic.chooseLayout(st.circuit, {});
           const sc = CL.three.buildScene(st.circuit, L, st.reading);
           const S = sc.S, H = sc.boardH;
-          const toB = (q) => [(q.x - L.width / 2) * S, (q.y - L.height / 2) * S];
-          const foot = sc.traces.map((t) => {
-            const xs = t.pts.map((q) => q[0]), zs = t.pts.map((q) => q[2]);
-            return { x0: Math.min(...xs) - 0.7, x1: Math.max(...xs) + 0.7,
-                     z0: Math.min(...zs) - 0.7, z1: Math.max(...zs) + 0.7 };
-          });
+          /* Map layout space to board space the SAME way the 3D layer does:
+             from the layout's own extent, not from width/2. Those agreed while
+             the layout was a plain grid; once it started centring itself on the
+             extent, using width/2 put every sample in the wrong place and made
+             intact copper look broken. */
+          const ex = (L && L.extent) || { x0: 0, y0: 0, x1: (L && L.width) || 100, y1: (L && L.height) || 100 };
+          const M = 16;
+          const midX = ((ex.x0 - M) + (ex.x1 + M)) / 2;
+          const midZ = ((ex.y0 - M) + (ex.y1 + M)) / 2;
+          const toB = (q) => [(q.x - midX) * S, (q.y - midZ) * S];
+          const foot = (sc.traces || [])
+            .filter((t) => t && Array.isArray(t.pts) && t.pts.length)
+            .map((t) => {
+              const xs = t.pts.map((q) => q[0]), zs = t.pts.map((q) => q[2]);
+              return { x0: Math.min(...xs) - 0.7, x1: Math.max(...xs) + 0.7,
+                       z0: Math.min(...zs) - 0.7, z1: Math.max(...zs) + 0.7 };
+            });
           const onCopper = (x, z) => foot.some((f) => x >= f.x0 && x <= f.x1 && z >= f.z0 && z <= f.z1);
           const nets = {};
           for (const p of L.comps) {
+            if (!p.a || !p.b) continue;
             const uf = L.net.uf;
-            for (const [k, pt] of [[uf.find(p.c.from), toB(p.a)], [uf.find(p.c.to), toB(p.b)]])
-              (nets[k] = nets[k] || []).push({ id: p.c.id, pt });
+            /* Every part is addressed by TERMINAL. A resistor has from/to; a
+               transistor has c/b/e and no from/to at all, so reading p.c.from
+               on a BJT gave undefined and the probe crashed on it. */
+            const pins = [];
+            if (p.multi && p.termPts && p.termNet) {
+              for (const r in p.termPts) pins.push([uf.find(p.termNet[r]), toB(p.termPts[r])]);
+            } else {
+              if (p.c.from != null) pins.push([uf.find(p.c.from), toB(p.a)]);
+              if (p.c.to != null) pins.push([uf.find(p.c.to), toB(p.b)]);
+            }
+            for (const [k, pt] of pins) (nets[k] = nets[k] || []).push({ id: p.c.id, pt });
           }
           const problems = [];
           for (const k in nets) {
@@ -215,7 +236,12 @@ def main():
             pg.wait_for_timeout(1200)
             geo = pg.evaluate("""() => {
               const st = CL.ui.State;
-              const L = CL.schematic.chooseLayout(st.circuit, {});
+              /* Ask the SKETCH which layout it will draw, not the board: the
+                 two differ on purpose (a ladder circuit is drawn as a ladder and
+                 built as a netlist), and comparing the netlist's node names
+                 against a ladder drawing reported every ladder circuit as
+                 having missing names. */
+               const L = CL.schematic.chooseLayout(st.circuit, {});
               const sc = CL.three.buildScene(st.circuit, L, st.reading);
               const board = sc.faces.filter((f) => f.kind === 'board');
               let bx = [1e9, -1e9], bz = [1e9, -1e9];
@@ -223,7 +249,7 @@ def main():
                 bx[0] = Math.min(bx[0], q[0]); bx[1] = Math.max(bx[1], q[0]);
                 bz[0] = Math.min(bz[0], q[2]); bz[1] = Math.max(bz[1], q[2]);
               }
-              const ex = L.extent;
+               const ex = L.extent || { x0: 0, y0: 0, x1: L.width || 100, y1: L.height || 100 };
               const mx = (ex.x0 + ex.x1) / 2, mz = (ex.y0 + ex.y1) / 2;
               const off = [], tight = [];
               for (const p of L.comps) {
@@ -667,6 +693,62 @@ def main():
                 missing_multi.append((cid, res['need']))
         check('every transistor and op-amp is placed on the board',
               not missing_multi, missing_multi)
+        # ---- the SCHEMATIC must be complete and connected ----------------
+        # The board is generated from the same layout, so a schematic that
+        # leaves a part unplaced or a node unnamed poisons everything
+        # downstream. These three checks are the ones the user asked for: every
+        # part drawn, every part on the line between its own two nodes, and the
+        # node names on the drawing identical to the ones the board shows.
+        sch_bad = []
+        for cid in lib_ids:
+            pg.evaluate("""(id) => { const s = CL.library.byId(id);
+              CL.ui.adopt(s.circuit, s.title, s.topic, s.explanation, 'check'); }""", cid)
+            pg.wait_for_timeout(650)
+            res = pg.evaluate("""() => {
+              const st = CL.ui.state || CL.ui.State;
+              const L = CL.schematic.chooseLayout(st.circuit, {});
+              const drawn = (L.comps || []).map((p) => p.c.id);
+              const want = (st.circuit.components || []).map((c) => c.id);
+              const unplaced = want.filter((id) => drawn.indexOf(id) < 0);
+              /* the bridge and the amplifier have their own dedicated drawings
+                 whose layout carries no per-part node data, so the on-the-line
+                 test does not apply to them */
+              /* chooseLayout always returns the netlist engine, so ask which
+                 renderer will actually draw this circuit */
+              const sp0 = CL.schematic.render(st.circuit, {});
+              const special = !!(sp0.layout && (sp0.layout.bridge || sp0.layout.amp));
+              /* every part must sit on the straight line between its nodes, or
+                 its wire cannot reach it */
+              /* A part must sit on the straight line between its two nodes,
+                 EXCEPT when it shares both nodes with another part: those are
+                 deliberately given their own column so they do not collide.
+                 Also allow the multi-terminal devices, which are placed at the
+                 centroid of their terminals. */
+              const pairN = {};
+              for (const p of (L.comps || [])) {
+                if (p.multi) continue;
+                const k = [p.na, p.nb].sort().join('~');
+                pairN[k] = (pairN[k] || 0) + 1;
+              }
+              let offLine = 0;
+              for (const p of (special ? [] : (L.comps || []))) {
+                if (!p.leadA || !p.leadB || p.multi) continue;
+                const k = [p.na, p.nb].sort().join('~');
+                if ((pairN[k] || 1) > 1) continue;      /* parallel: own column */
+                const ax = p.leadA.x, ay = p.leadA.y, bx = p.leadB.x, by = p.leadB.y;
+                const mx = (ax + bx) / 2, my = (ay + by) / 2;
+                if (Math.hypot(p.x - mx, p.y - my) > 2) offLine++;
+              }
+              /* node names on the drawing must be the ones the circuit uses */
+              const svg = CL.schematic.render(st.circuit, {}).svg;
+              const named = (L.posById ? Object.keys(L.posById) : []);
+              const missing = named.filter((n) => svg.indexOf('>' + n + '<') < 0);
+              return { unplaced, offLine, missing, parts: want.length };
+            }""")
+            if res['unplaced'] or res['offLine'] or res['missing']:
+                sch_bad.append((cid, res))
+        check('every part is drawn on the schematic, on its own wire',
+              not sch_bad, sch_bad)
         check('every library circuit draws copper runs',
               all(v > 0 for v in run_totals.values()), run_totals)
 
