@@ -466,6 +466,44 @@ async function tutorTier() {
   check('an unusable model list terminates instead of looping forever', terminated);
   check('and makes a bounded number of requests', fetchCount > 0 && fetchCount < 20, fetchCount);
 
+  /* ---- who pays for a request ------------------------------------------
+   * The built-in key must never outrank a student's own key, and a student
+   * who has pasted one must work with no account at all. These are the rules
+   * that keep a shared quota shared, so they are tested directly. */
+  function loadWithStore(store) {
+    const ctx = {
+      window: {}, console, setTimeout, TextEncoder,
+      localStorage: { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = v; } },
+      fetch: () => Promise.reject(new Error('not called'))
+    };
+    ctx.window = ctx;
+    vm.createContext(ctx);
+    vm.runInContext(fs2.readFileSync(path.join(SRC, 'ai.js'), 'utf8'), ctx, { filename: 'ai.js' });
+    return ctx;
+  }
+
+  const OWN = 'AIzaSyOWNKEYaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const SHARED = 'AIzaSySHAREDKEYbbbbbbbbbbbbbbbbbbbbbbbbbb';
+
+  let c = loadWithStore({});
+  check('with no key anywhere, resolveKey is empty', c.CL.ai.resolveKey('') === '');
+
+  c = loadWithStore({ cl_default_key: SHARED });
+  check('a saved shared key is used', c.CL.ai.resolveKey('') === SHARED);
+  check('a student key is preferred over the shared one', c.CL.ai.resolveKey(OWN) === OWN, 'own key lost to shared key');
+  check('hasDefault tells the UI a shared key exists', c.CL.ai.hasDefault() === true);
+
+  c = loadWithStore({ cl_default_key: SHARED, cl_key: OWN });
+  check('defaultKey ignores the student slot', c.CL.ai.defaultKey() === SHARED);
+
+  c = loadWithStore({ cl_default_key: 'gsk_notvisioncapable123456789' });
+  check('a chat-only key is refused for photo work', c.CL.ai.resolveKey('') === '', c.CL.ai.resolveKey(''));
+
+  /* window.CL_DEFAULT_KEY is how the build-time key arrives. */
+  c = loadWithStore({});
+  c.CL_DEFAULT_KEY = SHARED;
+  check('the build-time key is picked up from window', c.CL.ai.resolveKey('') === SHARED);
+
   /* The tutor's context must carry the student's real numbers. */
   const tut = loadCL();
   check('the tutor prompt forbids markdown and invented parts',
