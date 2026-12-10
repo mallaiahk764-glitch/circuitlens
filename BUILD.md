@@ -21,6 +21,22 @@ accepts it. Publish through the Contents API (`PUT /repos/:r/contents/:path`)
 one file at a time, passing the existing `sha` for updates. Creating
 trees/blobs returns 422 — do not retry that route.
 
+**The built page must land on the repository root `index.html`.** That is the
+path Pages serves. Publishing `dev/index.html` there (or anywhere) replaces the
+app with a template that only links to `/src/*.js`, and those absolute paths
+404 on a project-site URL — the site loads, logs no error, and is an empty
+shell. `tools/publish.py` therefore maps `dist/index.html -> index.html` and
+never publishes the template; `tests/browser_check.py` fails unless the page
+ships its stylesheet inline, has no external `/src` script and exposes
+`CL.ui`. Run the live variant before believing a deploy:
+
+```
+CL_LIVE=https://mallaiahk764-glitch.github.io/circuitlens/ python3 tests/browser_check.py
+curl -s -o /tmp/l.html -w '%{size_download}' https://mallaiahk764-glitch.github.io/circuitlens/
+python3 -c "import hashlib,io;print(hashlib.sha1(io.open('/tmp/l.html','rb').read()).hexdigest()[:10])"
+# must equal the sha12 printed by tools/inline.py
+```
+
 `tools/publish.py` does this: `GH_TOKEN=github_pat_... python3
 tools/publish.py --all` uploads the page, sources, tests and tools, skipping
 any file whose git blob sha already matches the remote. Passing the token in
@@ -48,7 +64,7 @@ means the tree really changed.
 ```
 node tests/assignment1.test.js          # 26 checks: solver, topology, flow, story
 node tests/accounts.test.js             # 30 checks: saved circuits, guest mode, curve freeze
-python3 tests/browser_check.py          # 29 checks against dist/
+python3 tests/browser_check.py          # 38 checks against dist/
 CL_LIVE=https://mallaiahk764-glitch.github.io/circuitlens/ python3 tests/browser_check.py
 ```
 
