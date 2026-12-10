@@ -259,3 +259,50 @@ requested — a Deep answer that silently used cached Flash would be the
 wrong model with the right label. The keyless build and the keyed build
 are both exercised: with a key the gate is asserted, without one the
 suite asserts there is no gate and the simulation still runs.
+
+## Electrons follow the copper, or they are not drawn
+
+The current dots are the part of the 3D panel that carries the physics, so
+they are built from solved values and drawn on the metal. Four separate
+faults stopped that from being true.
+
+**A shared timer.** Every part animated against a clock whose length was
+the LONGEST part's path. A 57-unit part on a 129-unit clock spent 56% of
+each cycle past the end of its own path: its dots disappeared and
+reappeared elsewhere. That, precisely, is "electrons revolving randomly".
+Each flow now wraps at its own `len`, so a dot cannot leave the wire it
+is on.
+
+**Pins taken from the wrong frame.** `layout.leadA`/`leadB` look like the
+right thing to use — they are called leads — but they are the
+schematic's net anchors, which sit outside the board. V1's leads map to
+(−111, 99) while its body, pads and traces are at (−68, 64). Every dot
+floated in green laminate beside the copper. Pins now come from
+`layout.a`/`layout.b`, the same frame the pads are placed from.
+
+**An op-amp that could not amplify.** `stampOpamp` wrote `A·(vp−vm)`
+into the right-hand side *and* stamped the same dependence into the
+matrix, so the gain was counted twice: a 0.2 V input demanded 400 kV,
+the rail clamp caught it, the linearisation switched itself off, and
+the row degenerated to "V(out) = what it already was". The inverting
+amplifier solved to 1e-19 A and drew no electrons at all. A VCVS is one
+equation, `V(out) − A·(V+ − V−) = 0`, and nothing in B. It now gives
+vout = −9.9999 V for a 1 V input with Rf/Rin = 10.
+
+**Two solutions mixed.** For a driven circuit `annotateAc` took
+`currents` from the transient but left `nodeV` at the DC operating
+point, which is 0 V for a sine at t=0. The table could show hundreds of
+volts at one node and 0 mA in the branch feeding it. Both now come from
+the same settled sample.
+
+Chaining every part into one grand loop was tried and abandoned: where
+current splits, walking branch A forward then branch B backwards to
+close the ring animates half the dots against their own current. One
+flow per part, each with the copper tail that leads to the next, keeps
+both the direction and the continuity.
+
+`browser_check.py` now walks all nine library circuits and fails if any
+one of them draws no current, if a flow is a bare stub between two pins,
+or if any point of a flow lies off the board. It also checks the
+inverting amplifier's gain, virtual ground and current, and that the two
+are consistent — the checks that found the op-amp bug.
