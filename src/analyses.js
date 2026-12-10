@@ -444,23 +444,52 @@
   }
 
   /* Pick the analyses that make sense for this circuit. */
+  /* Chart results are pure functions of the netlist, so remember them. The
+     diode characteristic alone runs a 300-step transient twice (once for the
+     working point, once for the chart), so re-rendering the same circuit — a
+     camera move, a window resize, an explanation arriving — repeated that work
+     every time. Keyed by the canonical netlist, capped, and cleared wholesale
+     when it fills so a long session cannot grow without bound. */
+  const CHART_CACHE = new Map();
+  const CHART_CACHE_MAX = 80;
+
+  function cacheKey(id, circuit) {
+    return id + '|' + (CL.store && CL.store.canonical
+      ? CL.store.canonical(circuit)
+      : JSON.stringify((circuit.components || []).map((c) => c.id + c.type)));
+  }
+
+  function cached(id, fn) {
+    return function (circuit) {
+      const k = cacheKey(id, circuit);
+      if (CHART_CACHE.has(k)) return CHART_CACHE.get(k);
+      const r = fn(circuit);
+      if (CHART_CACHE.size >= CHART_CACHE_MAX) CHART_CACHE.clear();
+      CHART_CACHE.set(k, r);
+      return r;
+    };
+  }
+
+  function clearChartCache() { CHART_CACHE.clear(); }
+
   function plan(circuit) {
     const comps = circuit.components || [];
     const has = (t) => comps.some((c) => c.type === t);
     const out = [];
     // device characteristics
-    if ((has('diode') || has('led')) && !has('zener')) out.push({ id: 'diodeIV', fn: diodeIV });
-    if (has('zener')) out.push({ id: 'diodeIV', fn: diodeIV });
-    if (has('bjt')) out.push({ id: 'bjtCurves', fn: bjtCurves });
+    if ((has('diode') || has('led')) && !has('zener')) out.push({ id: 'diodeIV', fn: cached('diodeIV', diodeIV) });
+    if (has('zener')) out.push({ id: 'diodeIV', fn: cached('diodeIV', diodeIV) });
+    if (has('bjt')) out.push({ id: 'bjtCurves', fn: cached('bjtCurves', bjtCurves) });
     // circuit-level
-    out.push({ id: 'transfer', fn: transfer });
+    out.push({ id: 'transfer', fn: cached('transfer', transfer) });
     if (has('capacitor') || has('inductor')) {
-      out.push({ id: 'bode', fn: bode });
-      out.push({ id: 'bodePhase', fn: bodePhase });
+      out.push({ id: 'bode', fn: cached('bode', bode) });
+      out.push({ id: 'bodePhase', fn: cached('bodePhase', bodePhase) });
     }
-    out.push({ id: 'transient', fn: transient });
+    out.push({ id: 'transient', fn: cached('transient', transient) });
     return out;
   }
 
-  CL.analyses = { plan, diodeIV, bjtCurves, transfer, bode, bodePhase, transient, pickOutputNode };
+  CL.analyses = { plan, diodeIV, bjtCurves, transfer, bode, bodePhase, transient, pickOutputNode,
+    clearChartCache, CHART_CACHE };
 })();
