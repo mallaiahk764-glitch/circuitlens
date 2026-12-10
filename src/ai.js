@@ -47,7 +47,9 @@
     '  pot        {from,to,value}',
     '',
     'RULES',
-    '- Node names: use "gnd" for the earthed/negative rail. Use readable names (vin, vout, base, collector, ac_in).',
+    '- Node names: PRESERVE the names printed on the diagram exactly, including capitals and underscores (NODE_A stays NODE_A, not node_a). Use "gnd" for the earthed/negative rail. Only invent a plain name when the page has none.',
+    '- For every source, state which terminal is + : {"from": "<plus terminal>", "to": "<minus terminal>"}. A voltage source obeys v(from) - v(to) = value, so `from` is the plate/arrow side.',
+    '- Give magnitudes as a number plus a unit field when the page prints one, e.g. {"value": 10, "unit": "mA"}. Never drop the unit from a current.',
     '- Read the values printed on the diagram where visible. Convert suffixes to plain numbers: 4k7 -> 4700, 10uF -> 0.00001, 0.5mH -> 0.0005, 2.2meg -> 2200000.',
     '- If a value is unreadable, choose the standard value that makes the circuit work as drawn.',
     '- Every component must connect to two valid nodes. Never invent a component that is not in the image.',
@@ -126,6 +128,53 @@
     if (typeof v === 'string') return [v].filter(Boolean);
     return v.filter(function (x) { return typeof x === 'string' && x.trim(); })
       .map(function (x) { return x.trim(); }).slice(0, 8);
+  }
+
+  /* Parse a value *and* the unit printed beside it. The model is told to
+     return plain numbers, but a textbook page prints "10 mA" and that unit has
+     to survive: reading 10 mA as the number 10 turned a 10 mA source into a
+     10 A source and multiplied every node voltage on the board by 1000. */
+  var UNIT = {
+    a: 1, amp: 1, amps: 1, ampere: 1, amperes: 1,
+    ma: 1e-3, ua: 1e-6, '\\u00b5a': 1e-6, na: 1e-9,
+    v: 1, volt: 1, volts: 1, mv: 1e-3,
+    w: 1, mw: 1e-3,
+    s: 1, ms: 1e-3, us: 1e-6, '\\u00b5s': 1e-6, ns: 1e-9,
+    ohm: 1, ohms: 1, k: 1e3, kohm: 1e3, mohm: 1e6, meg: 1e6, megohm: 1e6,
+    hz: 1, khz: 1e3, mhz: 1e6
+  };
+
+  function scalar(v, dflt, unitKind) {
+    if (v === undefined || v === null || v === '') return dflt;
+    if (typeof v === 'number') return isFinite(v) ? v : dflt;
+    var raw = String(v).trim().replace(/[\\u03a9\\u2126]/g, 'ohm');
+    var m = raw.match(/(-?\\d+(?:\\.\\d+)?(?:e[+-]?\\d+)?)\\s*([a-zA-Z\\u00b5]*)/);
+    if (!m) return num(v, dflt);
+    var value = parseFloat(m[1]);
+    if (!isFinite(value)) return dflt;
+    var u = (m[2] || '').toLowerCase();
+    if (!u) return value;
+
+    /* "4k7", "2m2" style: the unit letter sits inside the digits */
+    var embedded = raw.match(/(-?\\d+)(meg|k|m|u|n|p)(\\d+)/);
+    if (embedded) {
+      var mult = UNIT[embedded[2]] || 1;
+      return parseFloat(embedded[1] + '.' + embedded[3]) * mult;
+    }
+    /* "10 mA": the letter after the number is a prefix on the base unit */
+    var pre = { m: 1e-3, u: 1e-6, '\\u00b5': 1e-6, n: 1e-9, k: 1e3 };
+    if (unitKind === 'current' || unitKind === 'voltage') {
+      if (u === 'ma') return value * 1e-3;
+      if (u === 'ua' || u === '\\u00b5a') return value * 1e-6;
+      if (u === 'na') return value * 1e-9;
+      if (u === 'a' || u === 'amp' || u === 'amps' || u === 'ampere' || u === 'amperes') return value;
+      if (u === 'v' || u === 'volt' || u === 'volts') return value;
+      if (u === 'mv') return value * 1e-3;
+      return value;                    /* bare number: leave it alone */
+    }
+    if (UNIT[u] !== undefined) return value * UNIT[u];
+    if (u.length > 1 && pre[u[0]] && (u.slice(1, 3) === 'hz')) return value * pre[u[0]];
+    return value;
   }
 
   function num(v, dflt) {
@@ -208,8 +257,20 @@
           c.gain = num(raw.gain, 1e5);
         }
       } else {
-        var from = String(raw.from || raw.plus || raw['in'] || raw.a || raw.positive || '').trim();
-        var to = String(raw.to || raw.minus || raw['out'] || raw.b || raw.negative || '').trim();
+        var from = String(raw.from || raw['in'] || raw.a || '').trim();
+        var to = String(raw.to || raw['out'] || raw.b || '').trim();
+        var plus = String(raw.plus || raw.positive || raw['+'] || '').trim();
+        var minus = String(raw.minus || raw.negative || raw['-'] || '').trim();
+
+        /* For a source, `from` must be the terminal the arrow/plate points to,
+           i.e. the + side: v(from) - v(to) = value. When the model identifies
+           the terminals as plus/minus we trust those over from/to, because a
+           reversed pair silently negates every DC reading in the app. */
+        if ((type === 'vsource' || type === 'isource') && plus && minus) {
+          from = plus; to = minus;
+        } else if (!from || !to) {
+          if (plus && minus) { from = plus; to = minus; }
+        }
         if (!from || !to || from === to) return;
         c.from = from; c.to = to;
 
@@ -218,10 +279,20 @@
           if (['sine', 'sin', 'ac'].indexOf(w) >= 0) w = 'sine';
           else if (['square', 'pulse', 'pwm'].indexOf(w) >= 0) w = 'square';
           else w = 'dc';
-          var v = num(raw.value !== undefined ? raw.value : raw.amp, type === 'isource' ? 0.001 : 5);
+          var kind = type === 'isource' ? 'current' : 'voltage';
+          var rawV = raw.value !== undefined ? raw.value : raw.amp;
+          /* a source's unit is carried in `unit` when the model supplies it,
+             otherwise the value string itself still includes it ("10 mA") */
+          if (raw.unit && typeof rawV === 'number') {
+            var uu = String(raw.unit).toLowerCase();
+            if (uu === 'ma') rawV = rawV / 1000;
+            else if (uu === 'ua' || uu === '\\u00b5a') rawV = rawV / 1e6;
+          }
+          var v = scalar(rawV, type === 'isource' ? 0.001 : 5, kind);
           c.wave = w;
           c.value = v;
-          c.amp = num(raw.amp !== undefined ? raw.amp : v, v);
+          c.amp = scalar(raw.amp !== undefined ? raw.amp : v, v, kind);
+          if (raw.unit) c.unit = String(raw.unit);
           c.freq = num(raw.freq !== undefined ? raw.freq : raw.frequency, 50);
           c.offset = num(raw.offset, 0);
           c.duty = num(raw.duty, 0.5);
@@ -239,7 +310,15 @@
           c.pressed = raw.pressed !== undefined ? !!raw.pressed : true;
           c.ron = num(raw.ron, 0.05);
         } else {
-          c.value = num(raw.value !== undefined ? raw.value : raw.ohm, 1000);
+          var kindP = type === 'capacitor' ? 'capacitance' : type === 'inductor' ? 'inductance' : 'resistance';
+          c.value = scalar(raw.value !== undefined ? raw.value : raw.ohm, 1000, kindP);
+          /* a units field wins when the model supplies both, e.g. {value:470,unit:"uF"} */
+          if (raw.unit && typeof raw.value === 'number') {
+            var up = String(raw.unit).toLowerCase().replace(/[^a-z\u00b5]/g, '');
+            var pre = { m: 1e-3, u: 1e-6, '\u00b5': 1e-6, n: 1e-9, p: 1e-12 };
+            if (up && pre[up[0]]) c.value = Math.abs(raw.value) * pre[up[0]] * (raw.value < 0 ? -1 : 1);
+            else if (up[0] === 'k') c.value = raw.value * 1e3;
+          }
         }
       }
       comps.push(c);
@@ -553,7 +632,7 @@
     });
   }
 
-  CL.ai = {
+  CL.ai = { scalar, num,
     providerOf: providerOf,
     cleanKey: cleanKey,
     providerName: providerName,
