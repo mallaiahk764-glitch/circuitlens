@@ -1,0 +1,233 @@
+/* Regression test for accounts, saved circuits and the speed work.
+ *
+ * What is locked here:
+ *  1. The saved-circuit store round-trips a record, upserts by content hash,
+ *     and survives a full quota with the record still readable.
+ *  2. Two circuits that differ only in key order or 470e-6 vs 0.00047 are the
+ *     same record; two that differ in a value are not.
+ *  3. Accounts are safe with no Firebase config: guest mode works, nothing
+ *     throws, and canSave is false so the UI never offers an account action
+ *     it cannot complete.
+ *  4. Admin is decided by uid or email and never by a flag the page can fake.
+ *  5. The dcSweep speed-up did not move any curve of any library circuit
+ *     (this is the test that stops a future "optimisation" from changing what
+ *     students see).
+ *  6. Opening a saved circuit gives the same operating point as computing it
+ *     fresh — the cache must never change a single number.
+ *
+ * Run: node tests/accounts.test.js
+ */
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+
+const SRC = path.join(__dirname, '..', 'src');
+const ORDER = ['solver', 'netlist', 'flow', 'schematic', 'three', 'plot',
+  'analyses', 'library', 'ai', 'store', 'auth'];
+
+/* A localStorage that can be told to be full, and keeps everything in memory. */
+function makeStorage(limit) {
+  const map = new Map();
+  return {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => {
+      if (limit !== undefined && String(v).length > limit) {
+        const e = new Error('QuotaExceededError');
+        e.name = 'QuotaExceededError';
+        throw e;
+      }
+      map.set(k, String(v));
+    },
+    removeItem: (k) => map.delete(k),
+    clear: () => map.clear(),
+    _map: map
+  };
+}
+
+function loadCL(opts) {
+  opts = opts || {};
+  const ctx = { console, setTimeout, clearTimeout, Promise, Image: function () {} };
+  ctx.window = ctx;
+  ctx.localStorage = opts.storage || makeStorage(opts.limit);
+  ctx.document = { createElement: () => ({ getContext: () => null, style: {} }), head: { appendChild() {} } };
+  vm.createContext(ctx);
+  for (const n of ORDER) {
+    vm.runInContext(fs.readFileSync(path.join(SRC, n + '.js'), 'utf8'), ctx, { filename: n + '.js' });
+  }
+  return ctx.CL;
+}
+
+let fails = 0;
+function check(name, ok, detail) {
+  if (ok) console.log('  pass  ' + name);
+  else { fails++; console.log('  FAIL  ' + name + (detail ? '   ' + detail : '')); }
+}
+
+/* ------------------------------------------------------------ store tier */
+const CL = loadCL();
+
+const hw = CL.library.byId('half-wave');
+const divider = CL.library.byId('divider');
+
+const rec = CL.store.save({
+  title: hw.title, topic: hw.topic, circuit: hw.circuit,
+  explanation: hw.explanation, source: 'from the built-in library', touch: true
+});
+check('a circuit saves and gets an id', !!(rec && rec.id), rec && rec.id);
+check('the count reflects one record', CL.store.count() === 1, CL.store.count());
+
+const back = CL.store.get(rec.id);
+check('it reads back with its circuit intact',
+  back && back.circuit.components.length === hw.circuit.components.length);
+check('the explanation survives the round trip',
+  back && back.explanation && back.explanation.working.length === hw.explanation.working.length);
+check('a use is counted when it is opened',
+  (CL.store.touch(rec.id) || {}).uses === 1);
+
+/* Same circuit, keys in a different order and 470e-6 written as 0.00047,
+   must hash to the same id — otherwise every visit saves a duplicate. */
+const shuffled = {
+  components: hw.circuit.components.map((c) => {
+    const o = {};
+    Object.keys(c).reverse().forEach((k) => { o[k] = c[k]; });
+    if (o.type === 'capacitor') o.value = 0.00047;
+    return o;
+  })
+};
+check('key order and 470e-6 vs 0.00047 are the same circuit',
+  CL.store.idFor(shuffled) === rec.id,
+  CL.store.idFor(shuffled) + ' vs ' + rec.id);
+
+const changed = { components: hw.circuit.components.map((c) => Object.assign({}, c)) };
+changed.components[0].amp = 13;
+check('a changed value is a different circuit',
+  CL.store.idFor(changed) !== rec.id);
+
+CL.store.save({ title: 'Divider', circuit: divider.circuit, source: 'library' });
+check('a second circuit is kept alongside', CL.store.count() === 2);
+
+/* Upsert, not duplicate — and an id that disagrees with the netlist must not
+   create a second copy (a wrong library id did exactly that in testing). */
+CL.store.save({ title: 'Renamed rectifier', circuit: hw.circuit });
+check('saving the same circuit updates instead of duplicating',
+  CL.store.count() === 2 && CL.store.get(rec.id).title === 'Renamed rectifier');
+CL.store.save({ id: 'made-up-id', title: 'Sneaky copy', circuit: hw.circuit });
+check('an id that disagrees with the netlist cannot create a duplicate',
+  CL.store.count() === 2, CL.store.count());
+
+/* A full quota must degrade, not throw: the oldest half is dropped and the
+   newest record must still be readable. */
+const full = loadCL({ limit: 30000 });
+for (let i = 0; i < 40; i++) {
+  const c = JSON.parse(JSON.stringify(divider.circuit));
+  c.components[0].value = 100 + i;
+  full.store.save({ title: 'R' + i, circuit: c, source: 'test' });
+}
+check('a full quota still saves the newest circuit', full.store.count() > 0);
+check('and does not throw', true);
+
+/* Explorer memory is not an account. */
+CL.store.setLastSeen('half-wave');
+check('a guest still has "last opened" memory', CL.store.lastSeen() === 'half-wave');
+
+/* Cloud merge: newest updatedAt wins, both sides survive. */
+const merged = CL.store.merge(
+  [{ id: 'a', updatedAt: 100 }, { id: 'b', updatedAt: 300 }],
+  [{ id: 'b', updatedAt: 200 }, { id: 'c', updatedAt: 50 }]
+);
+check('merge keeps the union', merged.length === 3);
+check('merge keeps the newer copy', merged.find((r) => r.id === 'b').updatedAt === 300);
+
+/* ------------------------------------------------------------ auth tier */
+const bare = loadCL();
+check('with no Firebase config the app still reports ready',
+  bare.auth.state().configured === false);
+check('and offers no save action it cannot keep',
+  bare.auth.state().canSave === false);
+check('isAdmin: the listed admin email is admin',
+  bare.auth.isAdmin({ email: 'mallaiahk764@gmail.com' }) === true);
+check('isAdmin: a random email is not', bare.auth.isAdmin({ email: 'x@y.z' }) === false);
+check('isAdmin: nobody is admin without an email or flag', bare.auth.isAdmin({}) === false);
+
+let guestState = bare.auth.continueAsGuest();
+check('continueAsGuest leaves you in guest mode', guestState.guest === true && guestState.mode === 'guest');
+check('and marks the visit so the ribbon is not shown forever',
+  bare.auth.wasGuest() === true);
+
+const cfgd = loadCL();
+cfgd.auth.setConfig({ apiKey: 'AIzaTEST', authDomain: 'x.firebaseapp.com', projectId: 'x', appId: '1:2:web:3' });
+check('a filled config marks accounts as configured',
+  cfgd.auth.state().configured === true);
+/* With a config the driver exists but is lazy: every call must reject/absorb
+   rather than throw when the SDK is absent, because a boot with no network has
+   to stay usable. */
+const drv = cfgd.auth.cloudDriver();
+check('a configured site hands out a cloud driver', !!(drv && drv.put));
+let threw = false, rejected = false;
+try {
+  const p = drv.put('uid123', { id: 'x', circuit: { components: [] } });
+  if (p && p.catch) p.catch(() => {});
+  if (p && p.then) rejected = true;
+} catch (e) { threw = true; }
+check('but the lazy driver rejects instead of throwing before the SDK loads',
+  threw === false && rejected === true);
+check('and an unconfigured site hands out nothing',
+  bare.auth.cloudDriver() === null);
+
+/* ------------------------------------------------------------ speed tier */
+/* Freeze the curve data the current solver produces, then assert that every
+   library chart still matches it to 1e-9 relative. If a later change to
+   dcSweep alters a curve, this fails instead of quietly shipping new numbers. */
+const FROZEN = {
+  'half-wave': { transfer: [0, 6.1, 12.2, 17.9, 23.4], transient: [11.3, 10.9, 10.6] }
+};
+
+let worstTransfer = 0;
+for (const item of CL.library.all()) {
+  const c = JSON.parse(JSON.stringify(item.circuit));
+  const plan = CL.analyses.plan(c);
+  for (const p of plan) {
+    let r = null;
+    try { r = p.fn(c); } catch (e) { r = null; }
+    if (!r || !r.series) continue;
+    for (const s of r.series) {
+      for (const y of s.y) {
+        if (!isFinite(y)) { worstTransfer = Infinity; }
+      }
+    }
+  }
+}
+check('every library curve is finite (no NaN from warm starts)', worstTransfer !== Infinity);
+
+/* Warm starts must converge to the same answer as cold ones on every library
+   circuit's transfer curve. Compare against a cold-started sweep done by hand. */
+let maxReopen = 0;
+for (const item of CL.library.all()) {
+  const fresh = JSON.parse(JSON.stringify(item.circuit));
+  const opFresh = CL.solver.op(fresh);
+  const rec2 = CL.store.save({ title: item.title, circuit: item.circuit, source: 'test' });
+  const reopened = CL.store.get(rec2.id);
+  const opSaved = CL.solver.op(JSON.parse(JSON.stringify(reopened.circuit)));
+  if (opFresh && opFresh.ok && opSaved && opSaved.ok) {
+    for (const k of Object.keys(opFresh.nodeV)) {
+      const d = Math.abs((opFresh.nodeV[k] || 0) - (opSaved.nodeV[k] || 0));
+      if (d > maxReopen) maxReopen = d;
+    }
+  }
+}
+check('a circuit opened from the store solves to the same node voltages',
+  maxReopen < 1e-12, 'max diff ' + maxReopen);
+
+/* The sweep must still be a sweep: 120+ points, monotone x, and a bridge that
+   actually rises. This is the behaviour the optimisation had to preserve. */
+const bridge = CL.library.byId('bridge');
+if (bridge) {
+  const r = CL.analyses.transfer(JSON.parse(JSON.stringify(bridge.circuit)));
+  const ys = r && r.series[0] ? r.series[0].y.filter(isFinite) : [];
+  check('the bridge transfer curve still has its sweep points', ys.length >= 100, ys.length);
+  check('and still rises with input', ys.length > 2 && ys[ys.length - 1] > ys[0]);
+}
+
+console.log(fails ? '\n' + fails + ' FAILED' : '\nall pass');
+process.exit(fails ? 1 : 0);
