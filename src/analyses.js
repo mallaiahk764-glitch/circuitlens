@@ -256,13 +256,31 @@
       }
     }
 
+    /* Be honest about what the curve means. With only resistors the plot is a
+       plain ratio of the network: a straight line whose slope is attenuation.
+       Claiming "the slope gives the gain" on a flat or falling line told
+       students something false about their own circuit. */
+    const kinds = (circuit.components || []).map((c) => c.type);
+    const active = kinds.some((t) => t === 'bjt' || t === 'opamp');
+    const ys = curve && curve.y ? curve.y.filter((v) => isFinite(v)) : [];
+    const flat = ys.length > 2 && (Math.max(...ys) - Math.min(...ys)) < Math.abs(base) * 1e-3;
+
+    let note;
+    if (active) {
+      note = 'Reading the slope gives the gain; where the curve flattens, the stage has hit a rail or saturation and can no longer respond linearly.';
+    } else if (flat) {
+      note = 'This line is flat: the node being plotted does not vary with the swept source at all, so there is no transfer to measure.';
+    } else {
+      note = 'Only resistors are in the loop, so this is a plain ratio of the network \u2014 the slope is attenuation, not gain. A transistor or op-amp is needed before the curve can bend.';
+    }
+
     return {
       series: r.curves.map((c) => ({ x: c.x, y: c.y, label: c.label })),
       annotate,
       xLabel: `${isV ? 'Input voltage' : 'Input current'} (${isV ? 'V' : 'A'})`,
       yLabel: `Output at ${outNode} (V)`,
       title: 'Transfer characteristic',
-      note: 'Reading the slope gives the gain; where the curve flattens, the stage has hit a rail or saturation and can no longer respond linearly.'
+      note: note
     };
   }
 
@@ -384,16 +402,33 @@
     const outNode = pickOutputNode(circuit);
 
     const series = [];
-    const names = [outNode].filter(Boolean);
-    if (src.from && !names.includes(src.from)) names.push(src.from);
     const cols = ['#4cc9f0', '#ffd166', '#06d6a0'];
+
+    /* Always show what the source is doing. A driven circuit used to plot only
+       the output node, so a square wave across an all-resistive network drew a
+       dead flat line and the chart looked broken. The stimulus is the whole
+       point of a transient plot. */
+    if (r.traces && r.traces[src.from]) {
+      series.push({ x: Array.from(r.t), y: Array.from(r.traces[src.from]),
+        label: `V(${src.from}) \u2014 drive`, color: cols[0] });
+    } else if (src.from && src.to) {
+      /* a source between two named nodes: plot its own terminal difference */
+      const a = src.from === 'gnd' ? null : r.traces[src.from];
+      const b = src.to === 'gnd' ? null : r.traces[src.to];
+      if (a || b) {
+        const y = Array.from(r.t).map((_, i) => (a ? a[i] : 0) - (b ? b[i] : 0));
+        series.push({ x: Array.from(r.t), y, label: `V(${src.id}) \u2014 drive`, color: cols[0] });
+      }
+    }
+
+    const names = [outNode].filter((nm) => nm && nm !== src.from);
     names.forEach((nm, i) => {
       if (!r.traces[nm]) return;
       series.push({
         x: Array.from(r.t),
         y: Array.from(r.traces[nm]),
         label: `V(${nm})`,
-        color: cols[i % cols.length]
+        color: cols[(i + 1) % cols.length]
       });
     });
     if (!series.length) return null;
@@ -404,7 +439,7 @@
       title: 'Transient response',
       note: hasC
         ? 'The rounded corners are the capacitor charging and discharging: the time constant \u03C4 = RC sets how fast, and the ripple left over is what a filter has to smooth.'
-        : 'Waveform at each node over one cycle.'
+        : 'Every node here follows the drive instantly \u2014 with no capacitor or inductor, a resistive network has nothing to store energy, so the outputs are the input scaled and shifted.'
     };
   }
 
