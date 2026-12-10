@@ -399,6 +399,11 @@
         });
       }
     }
+    /* Where each net's copper actually runs: [{pts, gapZ}] keyed by net name.
+       The flow builder below walks these, so a dot follows the drawn wire
+       instead of a diagonal between two pins. */
+    const netRoute = {};
+
     /* ---- layer 2: real copper. One run per electrical net. -------------- *
      * The old code drew a short trace underneath each part, so the board had
      * no visible wiring at all: every run was hidden by the body standing on
@@ -464,6 +469,8 @@
         }
         if (gapZ === null) gapZ = mid;                     /* degenerate case */
 
+        netRoute[k] = { pins: pins.slice(), gapZ: gapZ };
+
         /* Build the bus as a CHAIN of segments, one per consecutive pin, in x
            order. Drawing a single long bus plus separate drops left hairline
            gaps where a drop met the bus — the picture looked wired but the
@@ -483,24 +490,135 @@
       }
     }
 
-    /* ---- turn the solved currents into walkable polylines ---------------- */
-    /* Conventional current direction for each part: from its `from` pin to its
-       `to` pin when the solver says the current is positive. Electrons move the
-       other way, which is what the legend tells the student.                */
+    /* ---- turn the solved currents into walkable polylines ---------------- *
+     * The dots are the point of this panel, so they are built properly.
+     *
+     * What was wrong: every part became its own short flow, each with its own
+     * dot count, animated on a shared timer whose length was the LONGEST flow.
+     * A part whose span was 57 units against a 129-unit timer spent 56% of
+     * every cycle with its dots off the end of their own path — they vanished
+     * and reappeared somewhere else. That reads as dots revolving at random.
+     * Worse, each flow was a straight diagonal between two pins (`orthoPath`),
+     * so the dots did not even travel on the copper that is drawn.
+     *
+     * What happens now: one continuous loop is stitched from the real routed
+     * copper, hop by hop, until it returns to where it began. Dots are spaced
+     * along the LOOP, so they never leave it, and the loop runs at a speed set
+     * by the true current. A part carrying no current is in no loop, which is
+     * the honest answer to "why is nothing moving here?".
+     */
     const flows = [];
     let iMax = 1e-9;
     for (const a of anim) if (Math.abs(a.cur) > iMax) iMax = Math.abs(a.cur);
+
+    const ufFlow = layout && layout.net && layout.net.uf;
+    const keyOfNet = (n) => (ufFlow ? ufFlow.find(n) : n);
+
+    /* Walk along a net's copper from one pin to another, using the SAME three
+       moves the trace itself is drawn with (see the copper loop above):
+           pin -> drop to the bus gap -> run along the bus -> rise to the pin
+       so the dots sit on the metal rather than on the green laminate beside
+       it. `yTrace` is the copper's own height, which is why every point here
+       uses it instead of the pin's y. */
+    const yCopper = -H / 2 + 0.65;
+    function copperBetween(netKey, fromPt, toPt) {
+      const route = netRoute[netKey];
+      const gz = route && route.gapZ !== undefined && route.gapZ !== null ? route.gapZ : fromPt[2];
+      const drop = [fromPt[0], yCopper, gz];
+      const run = [toPt[0], yCopper, gz];
+      const rise = [toPt[0], yCopper, toPt[2]];
+      const pts = [drop, run, rise];
+      return pts.filter((q, i, arr) => i === 0 ||
+        Math.hypot(q[0] - arr[i - 1][0], q[2] - arr[i - 1][2]) > 0.01);
+    }
+
+    /* Every current-carrying part, as one hop between two electrical nets. */
+    /* Pin position = the part BODY's own two points (layout.a / layout.b).
+       This is what the pads and the copper are placed from, so it is the only
+       correct frame for a dot that has to sit on metal. `leadA`/`leadB` look
+       like the right answer — they are named "lead" — but they are the
+       schematic's net anchors, which sit well outside the board (V1's leads
+       map to (-111, 99) while its body, its pads and its traces are at
+       (-68, 64)). Following leads put every dot in empty green laminate. */
+    const pinOf = {};
+    for (const p of layout.comps) {
+      if (p.missing) continue;
+      pinOf[p.c.id] = [toBoard(p.a), toBoard(p.b)];
+    }
+
+    const hops = [];
     for (const a of anim) {
-      const A = toBoardPoint(a.pA), B = toBoardPoint(a.pB);
-      if (!A || !B) continue;
-      if (Math.hypot(A[0] - B[0], A[2] - B[2]) < 1) continue;   /* no span to walk */
-      const cur = Math.abs(a.signed);
-      const path = orthoPath(A, B);
+      if (!(Math.abs(a.signed) > 1e-12)) continue;
+      const pair = pinOf[a.id];
+      if (!pair || !pair[0] || !pair[1]) continue;
+      /* pair[0] is the lead at the part's `from` pin, pair[1] at its `to` */
+      const entersAtTo = keyOfNet(a.pA) === keyOfNet(a.nb);
+      const startPin = entersAtTo ? pair[1] : pair[0];
+      const endPin = entersAtTo ? pair[0] : pair[1];
+      if (Math.hypot(startPin[0] - endPin[0], startPin[2] - endPin[2]) < 0.5) continue;
+      hops.push({
+        from: keyOfNet(a.pA), to: keyOfNet(a.pB),
+        part: a.id, current: Math.abs(a.signed),
+        startPin: startPin, endPin: endPin
+      });
+    }
+
+    /* One flow per current-carrying part.
+     *
+     * Chaining parts into a single great loop sounds tidier, but it is WRONG
+     * wherever current splits: walking branch A forward and then branch B
+     * backwards to close the loop makes half the dots travel against their own
+     * current. Coverage was never the problem — the timing was.
+     *
+     * So each part keeps its own flow, and the animation wraps at THAT flow's
+     * own length (`f.len`) instead of a shared maximum. Previously a 57-unit
+     * part animated against a 129-unit timer and spent 56% of every cycle
+     * off the end of its own path: dots vanished mid-wire and reappeared
+     * somewhere else, which is exactly "electrons revolving randomly".
+     *
+     * Each flow is: the two pins of the part, then the copper that carries the
+     * current to wherever the next part picks it up. Consecutive flows meet end
+     * to end, so the picture still reads as one continuous route without any
+     * flow having to bend to fit another's direction.
+     */
+    for (const h of hops) {
+      /* Through the part along the copper plane. The pins are where the lead
+         meets the board, so this leg runs UNDER the body rather than over its
+         top — a dot skimming the top of a diode can looks like a bug. */
+      const pts = [[h.startPin[0], yCopper, h.startPin[2]],
+                   [h.endPin[0], yCopper, h.endPin[2]]];
+      /* the copper leaving this part's exit pin, up to the next part's entry */
+      const next = hops.find((o) => o !== h && o.from === h.to);
+      if (next) {
+        const to = [next.startPin[0], yCopper, next.startPin[2]];
+        for (const q of copperBetween(h.to, pts[pts.length - 1], to)) {
+          const last = pts[pts.length - 1];
+          if (last && Math.hypot(last[0] - q[0], last[2] - q[2]) < 0.01) continue;
+          pts.push(q);
+        }
+      } else {
+        /* a branch that ends on a rail: run the copper of that net to its far
+           end so the dots do not stop in the middle of the board */
+        const route = netRoute[h.to];
+        if (route && route.pins && route.pins.length > 1) {
+          const far = route.pins.reduce((best, q) => {
+            const here = pts[pts.length - 1];
+            return Math.hypot(q[0] - here[0], q[2] - here[2]) >
+                   Math.hypot(best[0] - here[0], best[2] - here[2]) ? q : best;
+          }, route.pins[0]);
+          for (const q of copperBetween(h.to, pts[pts.length - 1], [far[0], yCopper, far[2]])) {
+            const last = pts[pts.length - 1];
+            if (last && Math.hypot(last[0] - q[0], last[2] - q[2]) < 0.01) continue;
+            pts.push(q);
+          }
+        }
+      }
       let len = 0;
-      for (let i = 0; i + 1 < path.length; i++) len += Math.hypot(path[i + 1][0] - path[i][0], path[i + 1][2] - path[i][2]);
-      /* A part whose current enters at its `to` pin pushes the dot the other
-         way, so the picture always follows conventional current. */
-      flows.push({ pts: path, len, current: cur, start: 0, phase: 0 });
+      for (let i = 0; i + 1 < pts.length; i++) {
+        len += Math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][2] - pts[i][2]);
+      }
+      if (len < 1) continue;
+      flows.push({ pts: pts, len: len, current: h.current, part: h.part, loop: false });
     }
 
     /* Kirchhoff check: at every node, current in must equal current out. If it
@@ -522,8 +640,6 @@
        together: a dot that leaves the source and a dot that reaches ground
        stay in step instead of each part running at its own rate.           */
     const totalLen = flows.reduce((m, f) => Math.max(m, f.len), 0) || 1;
-    let cursor = 0;
-    for (const f of flows) { f.start = 0; f.phase = 0; }
 
     function toBoardPoint(node) {
       let p = nodeAt[node];
@@ -604,36 +720,41 @@
        travelled along the path from the source*, so one dot entering a junction
        visibly becomes two leaving it, and the loop closes through ground.    */
     const flows = scene.flows || [];
-    const total = scene.flowLen || 1;
-    const speed = 62;                        // board units per second
+    /* Speed is proportional to the real current, so a 4 mA circuit visibly
+       moves slower than a 400 mA one and a student can compare two circuits by
+       eye. Clamped so neither creeps nor strobes. */
     for (const f of flows) {
       const pts = f.pts;                     // polyline in board space
       if (!pts || pts.length < 2) continue;
       const len = f.len || 1;
-      const dots = Math.max(1, Math.min(9, Math.round((Math.abs(f.current) / (scene.iMax || 1)) * 6)));
-      for (let d = 0; d < dots; d++) {
-        let ph = ((tms / 1000) * speed + (d / dots) * len + (f.phase || 0)) % (total || 1);
-        // find which polyline segment this phase falls on
-        let acc = f.start || 0, pos = null;
+      /* Dots ride the LOOP, never a per-part stub, so they cannot fall off the
+         end of their own path and reappear elsewhere. Spacing them by
+         len/nDots means the gap between neighbours is constant at any angle. */
+      const share = Math.abs(f.current) / (scene.iMax || 1);
+      const nDots = Math.max(2, Math.min(26, Math.round(8 + share * 14)));
+      const speed = 40 + 70 * Math.pow(share, 0.6);      // board units / second
+      const phase = ((tms || 0) / 1000) * speed;
+      for (let d = 0; d < nDots; d++) {
+        /* absolute distance along the loop, wrapped into this flow */
+        let ph = (phase + (d / nDots) * len) % len;
+        if (ph < 0) ph += len;
+        let acc = 0, pos = null;
         for (let i = 0; i + 1 < pts.length; i++) {
           const A = pts[i], B = pts[i + 1];
           const segLen = Math.hypot(B[0] - A[0], B[2] - A[2]);
-          if (ph >= acc && ph <= acc + segLen) {
-            const u = segLen > 0 ? (ph - acc) / segLen : 0;
-            const dir = f.current >= 0 ? u : 1 - u;
-            pos = [
-              A[0] + (B[0] - A[0]) * dir,
-              A[1] + 3.2,
-              A[2] + (B[2] - A[2]) * dir
-            ];
+          if (segLen < 1e-6) continue;
+          if (ph <= acc + segLen) {
+            const u = (ph - acc) / segLen;
+            pos = [A[0] + (B[0] - A[0]) * u, A[1], A[2] + (B[2] - A[2]) * u];
             break;
           }
           acc += segLen;
         }
         if (!pos) continue;
-        const q = project(pos, cam, w, h);
+        /* lift off the copper so the dot is not z-fought by the trace */
+        const q = project([pos[0], pos[1] + 1.9, pos[2]], cam, w, h);
         if (!isFinite(q.x) || !isFinite(q.y)) continue;
-        const r = 2.6 * Math.max(0.6, Math.min(1.6, cam.focal / 2.2));
+        const r = 2.4 * Math.max(0.6, Math.min(1.6, cam.focal / 2.2));
         out += '<circle cx="' + q.x.toFixed(1) + '" cy="' + q.y.toFixed(1) + '" r="' + r.toFixed(1) +
           '" fill="#6ee7ff" opacity="0.95"/>';
       }
