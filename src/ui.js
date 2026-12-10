@@ -36,6 +36,9 @@
     /* Accounts start after the first circuit is painted, so the visitor is
        never looking at an empty page while Firebase negotiates. */
     if (CL.accounts && CL.accounts.boot) setTimeout(() => CL.accounts.boot(), 0);
+    /* The tutor needs to exist before the first circuit is adopted, so it can
+       receive the cl:circuit event and load that circuit's conversation. */
+    if (CL.tutor && CL.tutor.boot) CL.tutor.boot();
   }
 
   /* --------------------------- photo intake ----------------------------- */
@@ -406,6 +409,14 @@
     /* Every circuit that reaches the screen is remembered — that is what makes
        a repeat visit instant. Silent for built-in library entries. */
     autoSave(circuit, title, topic, explanation, source);
+
+    /* Tell the tutor which circuit is open; it swaps to that circuit's own
+       conversation instead of answering about the previous one. */
+    try {
+      window.dispatchEvent(new CustomEvent('cl:circuit', {
+        detail: { circuit, title: title || '', topic: topic || '', source: source || '' }
+      }));
+    } catch (e) {}
   }
 
   /* Persistence hook. Kept out of adoptCircuit's callers so there is exactly
@@ -434,6 +445,26 @@
         $$('#table tr').forEach((tr) => tr.classList.remove('hi'));
         const tr = $('#table tr[data-id="' + g.dataset.id + '"]');
         if (tr) { tr.classList.add('hi'); tr.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); }
+      });
+    });
+  }
+
+  /* A one-click path from "that number looks odd" to asking about it. The
+     question is pre-filled with the student's real value, so the tutor answers
+     about THIS circuit rather than in the abstract. */
+  function askChip(question) {
+    return `<button class="rd-ask" type="button" data-ask="${esc(question)}"` +
+      ` title="Ask the tutor about this">?</button>`;
+  }
+
+  function wireAskChips(root) {
+    if (!root) return;
+    Array.from(root.querySelectorAll('[data-ask]')).forEach((b) => {
+      b.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (!CL.tutor) return;
+        CL.tutor.open();
+        setTimeout(() => CL.tutor.ask(b.getAttribute('data-ask')), 260);
       });
     });
   }
@@ -481,13 +512,15 @@
     let html = '';
     for (const [n, v] of live.nodes) {
       html += `<div class="rd"><span class="rd-n">${esc(n)}</span>
-        <span class="rd-v">${fmtV(v)}</span><span class="rd-n">peak</span></div>`;
+        <span class="rd-v">${fmtV(v)}</span><span class="rd-n">peak</span>
+        ${askChip('V(' + n + ') reads ' + fmtV(v) + ' at peak — why?')}</div>`;
     }
     for (const [id, p] of live.powers) {
       html += `<div class="rd small"><span class="rd-n">P(${esc(id)})</span>
         <span class="rd-v">${fmtW(p)}</span></div>`;
     }
     $('#readings').innerHTML = html;
+    wireAskChips($('#readings'));
     paintEnergised();
   }
 
@@ -563,16 +596,19 @@
     let html = '';
     for (const [n, v] of entries) {
       html += `<div class="rd"><span class="rd-n">${esc(n)}</span>
-        <span class="rd-v">${fmtV(v)}</span></div>`;
+        <span class="rd-v">${fmtV(v)}</span>
+        ${askChip('V(' + n + ') is ' + fmtV(v) + ' — why?')}</div>`;
     }
     const powers = Object.entries(op.power || {}).sort((a, b) => b[1] - a[1]).slice(0, 2);
     for (const [id, p] of powers) {
       const comp = (State.circuit.components || []).find((c) => c.id === id);
       if (!comp || comp.type === 'vsource') continue;
       html += `<div class="rd small"><span class="rd-n">P(${esc(id)})</span>
-        <span class="rd-v">${fmtW(p)}</span></div>`;
+        <span class="rd-v">${fmtW(p)}</span>
+        ${askChip('Why does ' + id + ' dissipate ' + fmtW(p) + '?')}</div>`;
     }
     $('#readings').innerHTML = html;
+    wireAskChips($('#readings'));
     paintEnergised();
   }
 
