@@ -21,14 +21,34 @@ accepts it. Publish through the Contents API (`PUT /repos/:r/contents/:path`)
 one file at a time, passing the existing `sha` for updates. Creating
 trees/blobs returns 422 — do not retry that route.
 
+`tools/publish.py` does this: `GH_TOKEN=github_pat_... python3
+tools/publish.py --all` uploads the page, sources, tests and tools, skipping
+any file whose git blob sha already matches the remote. Passing the token in
+the environment means it is never written into the workspace.
+
 `dev/index.html` holds the source template so it can never be mistaken for
 the deployed page again.
+
+## Rebuild
+
+```
+mkdir -p /tmp/min3 && for f in solver netlist flow schematic three plot analyses library ai \
+         store auth accounts ui; do node node_modules/.bin/terser src/$f.js \
+  -c -m --comments false -o /tmp/min3/$f.js; done
+python3 tools/build.py     # wraps bundle + css into /tmp/sa4/index.html
+python3 tools/inline.py    # -> dist/, site/, deploy/ ; prints size + sha12
+```
+
+`tools/build.py` pins the gzip mtime to 0, so a rebuild of unchanged source
+is byte-identical (**84,971 B `c620c51b11`**). Any change in size or hash
+means the tree really changed.
 
 ## Verification (both must pass before publishing)
 
 ```
 node tests/assignment1.test.js          # 26 checks: solver, topology, flow, story
-python3 tests/browser_check.py          # 11 checks against dist/
+node tests/accounts.test.js             # 30 checks: saved circuits, guest mode, curve freeze
+python3 tests/browser_check.py          # 29 checks against dist/
 CL_LIVE=https://mallaiahk764-glitch.github.io/circuitlens/ python3 tests/browser_check.py
 ```
 
@@ -41,6 +61,39 @@ V(nC)=1.0000 V; I(V3)=−15 mA (delivering), I(I1)=+10 mA, I(R2)=+5 mA,
 I(R5)=+4.156 mA, I(R7)=+5.844 mA, I(R4)=+0.844 mA, I(R6)=+3.311 mA,
 I(R3)=−10 mA. KCL residual 8.3e-11 A.
 
+## Accounts
+
+Google sign-in through Firebase, off by default. `auth/FIREBASE_SETUP.md` is the
+whole recipe: create the project, enable Google and Firestore, paste the rules,
+put the four config values into `src/auth.js`, rebuild. Until then the page is a
+clean guest experience and says so once in the ribbon.
+
+- `src/store.js` — saved circuits. A record is keyed by a canonical hash of the
+  netlist, so the same circuit is never stored twice and a repeat open is a map
+  lookup. Thumbnails are re-encoded to 240 px; the original photo is never kept.
+- `src/auth.js` — Firebase auth wrapper + Firestore driver. Loads the SDK only
+  when someone actually signs in; with no config it still reports `ready` and
+  `canSave: false`, and `cloudDriver().put()` rejects instead of throwing, so an
+  offline boot cannot break a save path.
+- `src/accounts.js` — the header menu, sign-in sheet, dashboard and the single
+  write path `saveCircuit()`. `ui.adoptCircuit` calls it for every circuit that
+  reaches the screen, which is what makes saving automatic.
+- Admin is `ADMIN_EMAILS` in `src/auth.js` (currently mallaiahk764@gmail.com).
+  It only controls the interface; the Firestore rules are what protect data.
+
+## Speed
+
+Three changes, all measured:
+
+| Change | Before | After |
+|---|---|---|
+| `dcSweep` per-point clone + cold Newton | 252 ms transfer curve | 24 ms |
+| Chart results memoised by netlist hash | 133 ms re-render | 0.37 ms |
+| Photo downscaled to 1600 px before upload | 4 MB camera photo | ~300 KB |
+
+`tests/accounts.test.js` freezes the curve data: a future "optimisation" that
+moves a plotted number fails the suite instead of shipping.
+
 ## Rendering gotchas that cost hours
 
 - The painter's sort in `three.js` must be **ascending in view z** with the
@@ -52,3 +105,11 @@ I(R3)=−10 mA. KCL residual 8.3e-11 A.
   returns `rgb(NaN,…)` and bodies render black.
 - `nodeAt` must be keyed by each part's own drawn endpoints, not only the
   contracted net name, or parts sharing a net collapse onto one point.
+- **Never size the PCB from `leadA`/`leadB` while placing bodies by
+  `a`/`b`.** Those are two different layout frames. `layout.extent` is the
+  bounding box over all four and is the only thing `three.js` may use to size
+  the slab, route copper or map a part onto the board. Sizing the board from
+  the net points made it 207 px wide while the bodies spanned 283 px, so V1,
+  D1, C1 and RL hung off the left edge with their traces still on the copper.
+  `browser_check.py` now asserts, on two circuits, that every body's projected
+  footprint lies inside the slab and that no two bodies are closer than 44 px.
