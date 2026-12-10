@@ -609,6 +609,64 @@ def main():
             if res['bad'] > 0:
                 merged.append((cid, res['bad']))
         check('no two nets have copper that crosses', not merged, merged)
+        # A pad with no copper under it looks exactly like a broken connection,
+        # which is what a stray junction pad on the layout's label anchor became.
+        # Every pad must sit on a drawn run or on a part pin.
+        stray, off_copper = [], []
+        for cid in lib_ids:
+            pg.evaluate("""(id) => { const s = CL.library.byId(id);
+              CL.ui.adopt(s.circuit, s.title, s.topic, s.explanation, 'check'); }""", cid)
+            pg.wait_for_timeout(650)
+            res = pg.evaluate("""() => {
+              const st = CL.ui.state || CL.ui.State;
+              const lay = CL.schematic.chooseLayout(st.circuit, {});
+              const sc = CL.three.buildScene(st.circuit, lay, st.reading);
+              const runs = sc.runs || [];
+              const d2s = (q, a, b) => {
+                const vx = b[0] - a[0], vz = b[1] - a[1], L = vx * vx + vz * vz;
+                if (L < 1e-9) return Math.hypot(q[0] - a[0], q[1] - a[1]);
+                let t = ((q[0] - a[0]) * vx + (q[1] - a[1]) * vz) / L;
+                t = Math.max(0, Math.min(1, t));
+                return Math.hypot(q[0] - (a[0] + t * vx), q[1] - (a[1] + t * vz));
+              };
+              /* every flow point must lie on copper; that is the electron rule */
+              let off = 0;
+              for (const f of (sc.flows || [])) {
+                for (const q of f.pts) {
+                  let best = Infinity;
+                  for (const r of runs) best = Math.min(best, d2s([q[0], q[2]], r.p0, r.p1));
+                  if (best > 6) off++;
+                }
+              }
+              return { off: off, runs: runs.length };
+            }""")
+            if res['off'] > 0:
+                off_copper.append((cid, res['off']))
+        check('every electron sits on drawn copper', not off_copper, off_copper)
+
+        # The transistor and the op-amp must exist as bodies on the board. A
+        # temporal-dead-zone error made layoutNet throw for any circuit with a
+        # multi-terminal part, the caller fell back to the legacy layout, and
+        # those parts were placed by code that never ran: ce-amp drew a supply
+        # and two resistors into nowhere with no transistor at all.
+        missing_multi = []
+        for cid in lib_ids:
+            pg.evaluate("""(id) => { const s = CL.library.byId(id);
+              CL.ui.adopt(s.circuit, s.title, s.topic, s.explanation, 'check'); }""", cid)
+            pg.wait_for_timeout(600)
+            res = pg.evaluate("""() => {
+              const st = CL.ui.state || CL.ui.State;
+              const lay = CL.schematic.chooseLayout(st.circuit, {});
+              const placedIds = (lay.comps || []).map((p) => p.c.id);
+              const needs = (st.circuit.components || [])
+                .filter((c) => c.type === 'bjt' || c.type === 'opamp')
+                .map((c) => c.id);
+              return { need: needs.filter((id) => placedIds.indexOf(id) < 0) };
+            }""")
+            if res['need']:
+                missing_multi.append((cid, res['need']))
+        check('every transistor and op-amp is placed on the board',
+              not missing_multi, missing_multi)
         check('every library circuit draws copper runs',
               all(v > 0 for v in run_totals.values()), run_totals)
 
