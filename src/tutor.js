@@ -86,12 +86,22 @@
     const wrap = el('div', 'tutor');
     wrap.id = 'tutor';
     wrap.innerHTML = `
-      <button class="tutor-fab" id="tutorFab" title="Ask the AI tutor" aria-label="Open the AI tutor">
-        <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 9.6 9.6 0 0 1-3-.5L3 21l1.5-4.2A8.4 8.4 0 0 1 3 11.5 8.4 8.4 0 0 1 12 3a8.4 8.4 0 0 1 9 8.5Z"/>
-          <path d="M9.5 12.5a2.5 2.5 0 1 1 3.2 2.4v.6"/>
-          <circle cx="12" cy="17.6" r=".6" fill="currentColor"/>
-        </svg>
+      <button class="tutor-tab" id="tutorTab" aria-controls="tutorDrawer" aria-expanded="false"
+              aria-label="Open the AI tutor" title="Open the AI tutor (Esc closes it)">
+        <span class="tutor-tab-in chat">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 9.6 9.6 0 0 1-3-.5L3 21l1.5-4.2A8.4 8.4 0 0 1 3 11.5 8.4 8.4 0 0 1 12 3a8.4 8.4 0 0 1 9 8.5Z"/>
+            <path d="M9.5 12.5a2.5 2.5 0 1 1 3.2 2.4v.6"/>
+            <circle cx="12" cy="17.6" r=".6" fill="currentColor"/>
+          </svg>
+          <span class="tutor-tab-label">Tutor</span>
+        </span>
+        <span class="tutor-tab-in x">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+            <path d="M5 5l14 14M19 5L5 19"/>
+          </svg>
+          <span class="tutor-tab-label">Close</span>
+        </span>
         <span class="tutor-fab-dot" id="tutorDot" hidden></span>
       </button>
       <aside class="tutor-drawer" id="tutorDrawer" aria-hidden="true" aria-label="AI tutor">
@@ -102,7 +112,10 @@
           </div>
           <div class="tutor-head-btns">
             <button class="btn tiny" id="tutorClear" title="Clear this conversation">Clear</button>
-            <button class="btn tiny" id="tutorClose" title="Close" aria-label="Close the tutor">✕</button>
+            <button class="btn tiny tutor-x" id="tutorClose" title="Close the tutor (Esc)" aria-label="Close the tutor">
+              <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round"><path d="M5 5l14 14M19 5L5 19"/></svg>
+              Close
+            </button>
           </div>
         </div>
         <div class="tutor-key" id="tutorKeyRow" hidden>
@@ -123,10 +136,15 @@
   }
 
   function wire() {
-    const fab = $('#tutorFab');
-    if (fab) fab.addEventListener('click', () => (T.open ? close() : open()));
+    const tab = $('#tutorTab');
+    if (tab) tab.addEventListener('click', () => (T.open ? close() : open()));
 
     $('#tutorClose').addEventListener('click', close);
+    /* Esc closes the drawer. It is the shortcut people try first, and it makes
+       "shut it for a minute" work without hunting for a button. */
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && T.open) { e.stopPropagation(); close(); }
+    });
     $('#tutorClear').addEventListener('click', () => {
       T.messages = [];
       persist();
@@ -194,9 +212,13 @@
   function open() {
     T.open = true;
     T.unread = 0;
-    const d = $('#tutorDrawer'), f = $('#tutorFab');
+    const d = $('#tutorDrawer'), t = $('#tutorTab');
     if (d) { d.classList.add('open'); d.setAttribute('aria-hidden', 'false'); }
-    if (f) f.classList.add('active');
+    if (t) {
+      t.setAttribute('aria-expanded', 'true');
+      t.setAttribute('aria-label', 'Close the AI tutor');
+      t.title = 'Close the AI tutor (Esc)';
+    }
     document.body.classList.add('tutor-open');
     const dot = $('#tutorDot'); if (dot) dot.hidden = true;
     paintLog();
@@ -207,9 +229,13 @@
 
   function close() {
     T.open = false;
-    const d = $('#tutorDrawer'), f = $('#tutorFab');
+    const d = $('#tutorDrawer'), t = $('#tutorTab');
     if (d) { d.classList.remove('open'); d.setAttribute('aria-hidden', 'true'); }
-    if (f) f.classList.remove('active');
+    if (t) {
+      t.setAttribute('aria-expanded', 'false');
+      t.setAttribute('aria-label', 'Open the AI tutor');
+      t.title = 'Open the AI tutor (Esc closes it)';
+    }
     document.body.classList.remove('tutor-open');
   }
 
