@@ -45,6 +45,22 @@ try{{var s=atob(B64),n=s.length,u=new Uint8Array(n);for(var i=0;i<n;i++)u[i]=s.c
 }})();
 </script>
 '''
+# ---- the built-in key -------------------------------------------------
+# The page works with no key at all (the library simulates fully). When the
+# owner supplies one at build time it is written here as window.CL_DEFAULT_KEY
+# and every online feature uses it for signed-in students, under a daily cap.
+# A key in a public page is readable by anyone: the gate and the cap are the
+# real protection, not obscurity. Never commit the key to source — pass it in.
+_key = os.environ.get('CL_DEFAULT_KEY', '').strip()
+if _key:
+    assert re.match(r'^(AIza[0-9A-Za-z_\-]{20,}|AQ\.[0-9A-Za-z_\-\.]{20,})$', _key), \
+        'CL_DEFAULT_KEY does not look like a Google API key'
+    html = html.replace('</body>',
+        '<script>window.CL_DEFAULT_KEY=' + repr(_key).replace("'", '"') + ';</script>\n</body>')
+    print('default key injected:', _key[:6] + '…' + _key[-4:])
+else:
+    print('default key: none supplied (page runs on the library + student keys)')
+
 html=html.replace('</body>', loader+'\n</body>')
 os.makedirs('/tmp/sa4',exist_ok=True)
 open('/tmp/sa4/index.html','w').write(html)
