@@ -28,6 +28,9 @@ def check(name, ok, detail=''):
         fails += 1
         print('  FAIL  ' + name + ('   ' + str(detail) if detail else ''))
 
+def num(v, d=0):
+    return __builtins__['round'](float(v), d) if isinstance(__builtins__, dict) else __import__('builtins').round(float(v), d)
+
 def free_port():
     s = socket.socket(); s.bind(('127.0.0.1', 0)); p = s.getsockname()[1]; s.close(); return p
 
@@ -191,6 +194,162 @@ def main():
           }).length;
         }""")
         check('copper has real height', raised > 20, raised)
+
+        # 6. every part must sit ON the PCB. The board rectangle and the part
+        #    positions were computed in two different frames, so on small
+        #    circuits the slab landed in one place and the components in another
+        #    — V1, D1, C1 and RL all hung off the edge of the half-wave board.
+        for label, circuit in [
+            ('half-wave rectifier', {'title': 'hw', 'components': [
+                {'id': 'V1', 'type': 'vsource', 'from': 's_in', 'to': 'gnd', 'wave': 'sine', 'amp': 12, 'freq': 50},
+                {'id': 'D1', 'type': 'diode', 'from': 's_in', 'to': 'vp'},
+                {'id': 'C1', 'type': 'capacitor', 'from': 'vp', 'to': 'gnd', 'value': 470e-6},
+                {'id': 'RL', 'type': 'resistor', 'from': 'vp', 'to': 'gnd', 'value': 1000},
+            ]}),
+            ('two-part circuit', {'title': 'tiny', 'components': [
+                {'id': 'V1', 'type': 'vsource', 'from': 'a', 'to': 'gnd', 'value': 5, 'wave': 'dc'},
+                {'id': 'R1', 'type': 'resistor', 'from': 'a', 'to': 'gnd', 'value': 100},
+            ]}),
+        ]:
+            pg.evaluate('(c) => CL.ui.adopt(c)', circuit)
+            pg.wait_for_timeout(1200)
+            geo = pg.evaluate("""() => {
+              const st = CL.ui.State;
+              const L = CL.schematic.chooseLayout(st.circuit, {});
+              const sc = CL.three.buildScene(st.circuit, L, st.reading);
+              const board = sc.faces.filter((f) => f.kind === 'board');
+              let bx = [1e9, -1e9], bz = [1e9, -1e9];
+              for (const f of board) for (const q of f.pts) {
+                bx[0] = Math.min(bx[0], q[0]); bx[1] = Math.max(bx[1], q[0]);
+                bz[0] = Math.min(bz[0], q[2]); bz[1] = Math.max(bz[1], q[2]);
+              }
+              const ex = L.extent;
+              const mx = (ex.x0 + ex.x1) / 2, mz = (ex.y0 + ex.y1) / 2;
+              const off = [], tight = [];
+              for (const p of L.comps) {
+                const cx = (p.x - mx) * sc.S, cz = (p.y - mz) * sc.S;
+                let xs = [1e9, -1e9], zs = [1e9, -1e9];
+                for (const f of sc.faces) {
+                  if (f.kind) continue;
+                  let fx = 0, fz = 0;
+                  for (const q of f.pts) { fx += q[0]; fz += q[2]; }
+                  fx /= f.pts.length; fz /= f.pts.length;
+                  if (Math.hypot(fx - cx, fz - cz) > 50) continue;
+                  for (const q of f.pts) {
+                    xs[0] = Math.min(xs[0], q[0]); xs[1] = Math.max(xs[1], q[0]);
+                    zs[0] = Math.min(zs[0], q[2]); zs[1] = Math.max(zs[1], q[2]);
+                  }
+                }
+                if (xs[0] < bx[0] - 1 || xs[1] > bx[1] + 1 || zs[0] < bz[0] - 1 || zs[1] > bz[1] + 1) off.push(p.c.id);
+              }
+              for (let i = 0; i < L.comps.length; i++) for (let j = i + 1; j < L.comps.length; j++) {
+                const a = L.comps[i], b = L.comps[j];
+                if (Math.hypot(a.x - b.x, a.y - b.y) < 44) tight.push(a.c.id + '/' + b.c.id);
+              }
+              return { off, tight };
+            }""")
+            check('every part sits on the PCB (' + label + ')', not geo['off'], ','.join(geo['off']))
+            check('no two bodies overlap (' + label + ')', not geo['tight'], ','.join(geo['tight']))
+
+        # restore the assignment-1 circuit for the remaining checks
+        pg.evaluate("""(c) => {
+          window.__circ = { title: 'Assignment 1', components: c, explanation: { working: ['x'], keyPoints: ['y'], equations: ['z'] } };
+          CL.ui.adopt(window.__circ);
+        }""", [
+            {'id': 'V3', 'type': 'vsource', 'from': 'n_top', 'to': 'gnd', 'value': 5, 'wave': 'dc'},
+            {'id': 'I1', 'type': 'isource', 'from': 'n_top', 'to': 'nB', 'value': 0.01},
+            {'id': 'R2', 'type': 'resistor', 'from': 'n_top', 'to': 'gnd', 'value': 1000},
+            {'id': 'R5', 'type': 'resistor', 'from': 'nB', 'to': 'nA', 'value': 10000},
+            {'id': 'R7', 'type': 'resistor', 'from': 'nB', 'to': 'nC', 'value': 10000},
+            {'id': 'R4', 'type': 'resistor', 'from': 'nA', 'to': 'nC', 'value': 20000},
+            {'id': 'R6', 'type': 'resistor', 'from': 'nA', 'to': 'nC', 'value': 5100},
+            {'id': 'R3', 'type': 'resistor', 'from': 'gnd', 'to': 'nC', 'value': 100}])
+        pg.wait_for_timeout(1200)
+
+        # ---- accounts, dashboard and the saved-circuit cache ----------------
+        # No Firebase config ships in this build, so the page must behave as a
+        # clean guest experience: an account button, a working dashboard, and
+        # every circuit adopted landing in the store by itself.
+        ui = pg.evaluate("""() => ({
+          acct: !!document.querySelector('#acctBtn'),
+          menu: !!document.querySelector('#acctMenu'),
+          dash: !!document.querySelector('#dashBack'),
+          sheet: !!document.querySelector('#authBack'),
+          label: (document.querySelector('#acctNm') || {}).textContent || '',
+          saved: CL.store ? CL.store.count() : -1,
+          cfg: CL.auth ? CL.auth.state().configured : null,
+          mode: CL.auth ? CL.auth.state().mode : '',
+          styled: getComputedStyle(document.body).backgroundColor
+        })""")
+        check('an account button is in the header', ui['acct'])
+        check('the account menu exists', ui['menu'])
+        check('the dashboard exists', ui['dash'])
+        check('the sign-in sheet exists', ui['sheet'])
+        check('a signed-out visitor is offered Sign in', 'Sign in' in ui['label'], ui['label'])
+        check('the stylesheet is applied (page is not blank white)',
+              ui['styled'] and 'rgb(8, 12, 18)' in ui['styled'], ui['styled'])
+        check('accounts report not-configured, not broken', ui['cfg'] is False)
+        check('the visitor is in guest mode', ui['mode'] in ('guest', 'offline'), ui['mode'])
+
+        # Adopting a circuit must save it with no click from the student.
+        pg.evaluate('(c) => CL.ui.adopt(c)', CIRC)
+        pg.wait_for_timeout(900)
+        saved = pg.evaluate('() => CL.store.count()')
+        check('adopting a circuit saves it automatically', saved >= 1, saved)
+
+        # Re-opening it must be fast and identical.
+        reopened = pg.evaluate("""() => {
+          const t0 = performance.now();
+          const r = CL.store.list()[0];
+          CL.ui.loadSaved(r);
+          const t1 = performance.now();
+          const op = CL.solver.op(CL.ui.State.circuit);
+          return { ms: t1 - t0, title: CL.ui.State.title,
+                   nV: op && op.ok ? op.nodeV['nC'] : null };
+        }""")
+        check('a saved circuit reopens quickly', reopened['ms'] < 900, num(reopened['ms'], 1))
+        # Assignment 1: V(nC) = 1.0000 V (the 0.1489 V node belongs to the
+        # nodal-analysis audit circuit, a different circuit entirely).
+        check('a saved circuit reopens with the same solve',
+              abs((reopened['nV'] or 0) - 1.0) < 1e-4, reopened['nV'])
+
+        # The dashboard lists what was saved.
+        dash = pg.evaluate("""() => {
+          CL.accounts.openDash();
+          const cards = document.querySelectorAll('#recentGrid .rcard');
+          const txt = document.querySelector('#dashStats').textContent;
+          return { cards: cards.length, stats: txt, open: document.querySelector('#dashBack').classList.contains('open') };
+        }""")
+        check('the dashboard opens', dash['open'])
+        check('the dashboard lists the saved circuit', dash['cards'] >= 1, dash['cards'])
+        check('the dashboard reports a count', 'saved circuits' in dash['stats'], dash['stats'])
+        pg.evaluate('() => CL.accounts.closeDash()')
+
+        # The guest path never demands a sign-up.
+        guest = pg.evaluate("""() => {
+          CL.accounts.openSheet();
+          const has = !!document.querySelector('#googleBtn') && !!document.querySelector('#guestBtn');
+          document.querySelector('#guestBtn').click();
+          return { has: has, closed: !document.querySelector('#authBack').classList.contains('open'),
+                   mode: CL.auth.state().mode };
+        }""")
+        check('the sheet offers Google and a guest route', guest['has'])
+        check('"just exploring" closes the sheet without an account', guest['closed'] and guest['mode'] == 'guest')
+
+        # ---- speed: the transfer sweep must be in the tens of ms ------------
+        speed = pg.evaluate("""() => {
+          const item = CL.library.all().find((x) => x.id === 'bridge') || CL.library.all()[0];
+          const c = JSON.parse(JSON.stringify(item.circuit));
+          const t0 = performance.now();
+          CL.analyses.transfer(c);
+          const t1 = performance.now();
+          return t1 - t0;
+        }""")
+        # 250 ms was the old cost; anything comfortably under that means the
+        # per-point clone and cold Newton restart are gone. The tighter budget
+        # is enforced in node (tests/accounts.test.js); here we only need the
+        # page to prove the hot path is no longer the slow one.
+        check('the transfer curve solves in under 150 ms', speed < 150, num(speed, 1))
 
         # a bare DC supply must never be turned into a 50 Hz sine
         dc = pg.evaluate("""() => {
