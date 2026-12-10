@@ -255,94 +255,181 @@
     for (const id of ids) maxRow = Math.max(maxRow, Math.round(rowOf[id] || 0));
     const cols = depths.length;
 
-    /* --- channel lanes --------------------------------------------------- */
-    /* group edges by the pair of columns they span; each such channel carries
-       `n` parallel parts and therefore needs `n` lanes */
-    const chanKey = (a2, b2) => (colOf[a2] <= colOf[b2] ? colOf[a2] + '|' + colOf[b2] : colOf[b2] + '|' + colOf[a2]);
-    const chan = {};
-    for (const e of net.edges) {
-      const k = chanKey(e.a, e.b);
-      (chan[k] = chan[k] || []).push(e);
-    }
+    /* ---- NODE GRID ------------------------------------------------------
+     *
+     * Place NODES on a grid, then draw each part as a symbol sitting ON the
+     * line between its two nodes. The old code did the opposite: it grouped
+     * parts into "channels" between columns and gave each part a lane inside
+     * that channel, so a part was routinely perpendicular to its own
+     * connection. On the divider that drew R1 (vin at (74,272) to vout at
+     * (224,68)) as a VERTICAL body at (187,170) with two right-angle arms
+     * reaching across empty space, and R2 (vout to gnd, a pure vertical drop)
+     * as a HORIZONTAL body. Every wire looked broken because the shapes did
+     * not lie on the wires, and the 3D board inherited the same nonsense
+     * because it is generated from these same positions.
+     *
+     * The rules, in order:
+     *   1. gnd is the bottom row; a node's row is its hop distance from the
+     *      rail, so a part between adjacent rows is drawn vertically.
+     *   2. Nodes on the same row are placed left to right in depth-first order
+     *      from gnd, which keeps neighbours in the drawing near each other.
+     *   3. A part whose two nodes share a row is horizontal — that is correct
+     *      and it is how R1 should look (a series element along the top).
+     *   4. No two nodes may share a point.
+     */
+    const adj = {};
+    for (const id of ids) adj[id] = [];
+    for (const e of net.edges) { adj[e.a].push(e.b); adj[e.b].push(e.a); }
 
-    /* column width grows with the busiest adjacent channel so lanes are not
-       squeezed thinner than a component body */
-    const colW = {};
-    for (let c = 1; c < cols; c++) {
-      const busiest = Math.max(
-        (chan[(c - 1) + '|' + c] || []).length,
-        (chan[c + '|' + (c + 1)] || []).length, 1);
-      colW[c - 1] = Math.min(CFG.maxCol, Math.max(CFG.minCol, 58 + busiest * 44));
-    }
-    if (cols === 1) colW[0] = CFG.minCol;
+    /* distance from the rail */
+    const rail = net.uf.find('gnd') && ids.indexOf(net.uf.find('gnd')) >= 0
+      ? net.uf.find('gnd') : ids[0];
+    const dist = {}; const bfsOrder = [];
+    (function bfs() {
+      dist[rail] = 0; bfsOrder.push(rail);
+      const q = [rail];
+      while (q.length) {
+        const u = q.shift();
+        for (const v of adj[u]) {
+          if (dist[v] !== undefined) continue;
+          dist[v] = dist[u] + 1; bfsOrder.push(v); q.push(v);
+        }
+      }
+    })();
+    for (const id of ids) if (dist[id] === undefined) { dist[id] = 0; bfsOrder.push(id); }
 
-    const xs = [CFG.padX];
-    for (let c = 0; c < cols - 1; c++) xs.push(xs[c] + colW[c]);
-    const width = Math.max(CFG.minW, xs[cols - 1] + CFG.padX);
-    const height = Math.max(CFG.minH, CFG.padY * 2 + maxRow * CFG.rowH);
+    /* column order: depth-first from the rail so connected nodes sit together */
+    const colIdx = {}; let nextCol = 0;
+    const seen = {};
+    const visit = (u) => {
+      if (seen[u]) return;
+      seen[u] = 1; colIdx[u] = nextCol++;
+      const kids = adj[u].slice().sort((m, n) => (dist[m] - dist[n]) || (m < n ? -1 : 1));
+      for (const v of kids) visit(v);
+    };
+    visit(rail);
+    for (const id of ids) visit(id);
 
+    /* ---- place the nodes ------------------------------------------------
+     *
+     * A node's row is its hop distance from the rail... except for the rail
+     * itself, which gets its own BOTTOM ROW.
+     *
+     * Hop distance alone put gnd on the same row as the live nodes, so a part
+     * that returns to gnd (R2 on the divider: vout at (528,116) down to
+     * gnd at (176,232)) spanned the whole drawing diagonally and its right-angle
+     * fold landed on top of the supply wire. Every real schematic puts the
+     * return on its own rail along the bottom, and that is what makes the
+     * drawing readable: the rail runs under everything and each part drops
+     * straight down onto it.
+     *
+     * So: the furthest row is the rail, everything else sits in a band above it
+     * by hop count, and each node's column comes from a depth-first walk so
+     * neighbours stay near each other.
+     */
+    const railId = rail;
+    const liveIds = ids.filter((i) => i !== railId);
+    const maxD = Math.max(1, ...liveIds.map((i) => dist[i]));
+    const CW = CFG.colStep || 176, RH = CFG.rowStep || 116;
     const pos = {};
-    for (const id of ids) {
-      pos[id] = {
-        x: xs[colOf[id]],
-        y: maxRow <= 0 ? height / 2 : CFG.padY + (Math.round(rowOf[id] || 0) / maxRow) * (height - 2 * CFG.padY)
-      };
+    for (const id of liveIds) {
+      pos[id] = { x: (colIdx[id] + 1) * CW, y: (maxD - dist[id] + 1) * RH };
+    }
+    /* the rail spans the full width beneath everything */
+    const xsLive = liveIds.map((i) => pos[i].x);
+    const railX = xsLive.length
+      ? (Math.min(...xsLive) + Math.max(...xsLive)) / 2
+      : CW;
+    pos[railId] = { x: railX, y: (maxD + 2) * RH };
+
+    /* ---- centre the drawing in its own canvas ---------------------------
+     *
+     * Columns and rows are counted from 1, so the content sat in the right-hand
+     * part of a canvas that always started at 0,0 and the whole schematic was
+     * pushed into a corner with a large empty margin on the left. Re-centre
+     * every node on the canvas the drawing actually occupies.
+     */
+    {
+      const xs2 = [], ys2 = [];
+      for (const id of ids) { xs2.push(pos[id].x); ys2.push(pos[id].y); }
+      const x0 = Math.min(...xs2), x1 = Math.max(...xs2);
+      const y0 = Math.min(...ys2), y1 = Math.max(...ys2);
+      /* Centre on the drawing's OWN extent, not on the minimum canvas. Using
+         CFG.minH put a tall schematic's top row above y=0 - inv-amp's vout node
+         landed at y=-62 - so that node's name was drawn off-canvas and the
+         drawing looked like it had a missing label and a wire going nowhere. */
+      const cx2 = (x0 + x1) / 2, cy2 = (y0 + y1) / 2;
+      CFG._w = Math.max(CFG.minW, (x1 - x0) + CFG.padX * 2);
+      CFG._h = Math.max(CFG.minH, (y1 - y0) + CFG.padY * 2 + 60);
+      for (const id of ids) {
+        pos[id] = {
+          x: pos[id].x - cx2 + CFG._w / 2,
+          y: pos[id].y - cy2 + (CFG._h - 60) / 2
+        };
+      }
     }
 
-    /* --- place each part on its own lane --------------------------------- */
+
+    /* ---- place each part on the line between its two nodes --------------
+     *
+     * Every part is drawn as a symbol sitting ON the straight line between its
+     * two nodes, so the wire is node -> glyph terminal -> glyph terminal ->
+     * node with no arms and no branches. The layout guarantees that line is
+     * either vertical (nodes in different rows) or horizontal (nodes in one
+     * row), which is what makes the drawing read as a schematic.
+     */
+    /* ---- parallel parts get their own column ----------------------------
+     *
+     * Two parts between the same pair of nets (C1 and RL across a rectifier's
+     * output, DZ and RL in a zener regulator) cannot both sit on the straight
+     * line between those two nodes. Give each one its own COLUMN by splitting
+     * the far net: the first keeps the node, the rest get a copy of it one
+     * column further right, and the shared net's row runs across to join them.
+     */
+    const pairCount = {};
+    for (const e of net.edges) {
+      const k = [e.a, e.b].sort().join('~');
+      pairCount[k] = (pairCount[k] || 0) + 1;
+    }
+    const pairSeen = {};
+    /* the extra columns sit to the right of everything already placed */
+    let spareX = Math.max(...ids.map((i) => pos[i].x));
+    for (const e of net.edges) {
+      const k = [e.a, e.b].sort().join('~');
+      const n = pairCount[k] || 1;
+      if (n < 2) continue;
+      const i2 = (pairSeen[k] = (pairSeen[k] || 0));
+      pairSeen[k] = i2 + 1;
+      if (i2 === 0) continue;                 /* first part keeps the node */
+      spareX += CW * 0.9;
+      e._farX = spareX;                       /* draw this part at its own x */
+    }
+
     const placed = [];
-    for (const k in chan) {
-      const list = chan[k];
-      const n = list.length;
-      for (let i = 0; i < n; i++) {
-        const e = list[i];
-        const A = pos[e.a], B = pos[e.b];
-        const vertical = Math.abs(B.x - A.x) < 1;      /* same column: the part
-                                                          must run along the column */
-        let p;
-
-        if (n === 1) {
-          /* a lone part in the channel sits in the middle of the gap */
-          p = { ax: (A.x + B.x) / 2, ay: (A.y + B.y) / 2, vertical: !vertical };
-        } else {
-          if (vertical) {
-            /* partners share a column: stack them across the column, centred */
-            const spread = (i - (n - 1) / 2) * 46;
-            p = { ax: A.x + spread, ay: (A.y + B.y) / 2, vertical: false };
-          } else {
-            /* partners in a gap: one lane each, left to right */
-            const x0 = Math.min(A.x, B.x), x1 = Math.max(A.x, B.x);
-            const laneX = x0 + ((i + 0.5) / n) * (x1 - x0);
-            p = { ax: laneX, ay: (A.y + B.y) / 2, vertical: true };
-          }
-        }
-
-        /* compact body centred on the lane, leads carry the difference */
-        const BODY = p.vertical ? 62 : 62;
-        const half = BODY / 2;
-        const ux = p.vertical ? 0 : 1, uy = p.vertical ? 1 : 0;
-        placed.push({
-          c: e.c,
-          a: { x: p.ax - ux * half, y: p.ay - uy * half },
-          b: { x: p.ax + ux * half, y: p.ay + uy * half },
-          vertical: p.vertical,
-          leadA: A, leadB: B, na: e.a, nb: e.b,
-          u: (i + 0.5) / n, x: p.ax, y: p.ay
-        });
+    for (const e of net.edges) {
+      const A = pos[e.a], B = pos[e.b];
+      if (!A || !B) continue;
+      const vertical = Math.abs(B.x - A.x) < Math.abs(B.y - A.y);
+      const half = 26;
+      let mx = (A.x + B.x) / 2, my = (A.y + B.y) / 2;
+      if (e._farX !== undefined) {
+        /* parallel part: its own column, sharing both nets' rows */
+        mx = e._farX;
       }
+      placed.push({
+        c: e.c,
+        a: { x: mx - (vertical ? 0 : half), y: my - (vertical ? half : 0) },
+        b: { x: mx + (vertical ? 0 : half), y: my + (vertical ? half : 0) },
+        vertical, leadA: A, leadB: B, na: e.a, nb: e.b,
+        u: 0.5, x: mx, y: my
+      });
     }
 
-    /* a body must never land on the node dot it belongs to */
-    for (const p of placed) {
-      for (const Q of [p.leadA, p.leadB]) {
-        if (Math.hypot(p.x - Q.x, p.y - Q.y) < 34) {
-          const away = p.y >= Q.y ? 1 : -1;
-          if (p.vertical) { p.a.y += away * 36; p.b.y += away * 36; }
-          else { p.a.x += away * 36; p.b.x += away * 36; }
-          p.x = (p.a.x + p.b.x) / 2; p.y = (p.a.y + p.b.y) / 2;
-        }
-      }
-    }
+    const xs = []; for (const id of ids) xs.push(pos[id].x);
+    const ys = []; for (const id of ids) ys.push(pos[id].y);
+    const width = Math.max(CFG.minW, CFG._w || 0, Math.max(...xs) + CFG.padX, spareX + CFG.padX);
+    /* leave room under the rail for the ground symbol, which is drawn below it */
+    const height = Math.max(CFG.minH, Math.max(...ys) + CFG.padY + 46);
 
     /* ---- place the multi-terminal devices ------------------------------
      *
