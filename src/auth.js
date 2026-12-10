@@ -8,7 +8,7 @@
  *
  * The Firebase web config is public by design (it identifies the project, it
  * is not a secret), so it ships in the page. Access control lives in the
- * Firestore rules documented in auth/FIREBASE_SETUP.md.
+ * Firestore rules documented in docs/google-sign-in.md.
  *
  * Admin: a user is admin when their uid is listed in ADMIN_UIDS or their email
  * is in ADMIN_EMAILS (below). The same two rules are written into the
@@ -23,7 +23,7 @@
 
   /* ------------------------------------------------------------------ config */
   /* Fill these in from Firebase console -> Project settings -> Your apps.
-     See auth/FIREBASE_SETUP.md for the click-by-click. Until then the app runs
+     See docs/google-sign-in.md for the click-by-click. Until then the app runs
      in guest-only mode and says so once, politely. */
   const CONFIG = {
     apiKey: '',
