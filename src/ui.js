@@ -277,7 +277,7 @@
           '). Press Test to see the exact reason.', 'warn');
         openKeyRow();
       } else {
-        status('Could not read the photo: ' + msg, 'warn');
+        reportAiFailure(e, hint);
       }
       offlineFallback(hint);
     } finally {
@@ -303,10 +303,48 @@
       status('Built ' + j.title + ' (' + j.circuit.components.length + ' parts) in ' + elapsed().toFixed(1) + ' s', 'ok');
     } catch (e) {
       beat.stop();
-      status('AI could not build that: ' + e.message, 'warn');
-      toast('Pick a circuit from the library below');
+      reportAiFailure(e, text);
     } finally {
       setBusy(false);
+    }
+  }
+
+  /* One place that decides what to tell the student when a model reply is
+     unusable. A bare "the model did not return a circuit" is true, unhelpful
+     and reads like the app is broken; every branch here ends in something the
+     person can actually do next. */
+  function reportAiFailure(e, hintText) {
+    const msg = String((e && e.message) || e);
+    const code = e && e.code;
+    let line = msg;
+    let extra = '';
+
+    if (code === 'MAX_TOKENS') {
+      line = 'The diagram was too big for one pass — the answer was cut off.';
+      extra = 'Try a tighter crop of just the circuit, or type its name instead.';
+    } else if (code === 'NO_CIRCUIT') {
+      const near = hintText ? CL.library.match(hintText) : null;
+      line = 'The model answered, but not with a circuit I can simulate.';
+      extra = near ? 'Did you mean “' + near.title + '” from the library?' : 'Try a tighter crop, or describe it in words.';
+    } else if (/429|quota|rate limit/i.test(msg)) {
+      line = 'The AI key is over its quota or rate limit right now.';
+      extra = 'Wait a minute and press Find again, or use the library below.';
+    } else if (/401|403|API key|PERMISSION_DENIED|SERVICE_DISABLED/i.test(msg)) {
+      line = 'That AI key was refused.';
+      extra = 'Press Test next to the key, or paste a working Gemini key.';
+      openKeyRow();
+    } else if (/network|fetch|Failed to fetch/i.test(msg)) {
+      line = 'Could not reach the AI service.';
+      extra = 'Check the connection and try again — the library below works offline.';
+    }
+
+    status(line + (extra ? ' ' + extra : ''), 'warn');
+    toast(line);
+    /* Never leave the student with an empty screen: fall back to the closest
+       library circuit when one is a plausible match. */
+    if (hintText && !State.circuit) {
+      const near = CL.library.match(hintText);
+      if (near) { loadLibrary(near.id); status('Showing “' + near.title + '” from the library instead', 'ok'); }
     }
   }
 
