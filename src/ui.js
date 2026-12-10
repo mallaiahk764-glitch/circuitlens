@@ -675,12 +675,27 @@
       if (i !== undefined) power[c.id] = c.type === 'resistor' ? i * i * Math.abs(c.value || 0) : Math.abs(i * (op.nodeV[c.from] || 0));
     }
     powers.sort((x, y) => y[1] - x[1]);
+    /* nodeV must come from the SAME transient sample as `currents`. Copying
+       the DC op's nodeV was silently mixing two solutions: a sine source sits
+       at 0 V at t=0, so the voltages were all zero while the currents were the
+       transient's real amplitudes (or the reverse), and the solver believed
+       whichever it read last. Everything the 3D view and the table show now
+       comes from one sample. */
+    const peakV = {};
+    for (const nm of (tr.nodes || [])) {
+      const a = tr.traces[nm];
+      if (!a) continue;
+      let mx = 0;
+      for (let i = from; i < n; i++) { const v = Math.abs(a[i]); if (v > mx) mx = v; }
+      peakV[nm] = mx;
+    }
     const steadyOp = {
       ok: true,
-      nodeV: Object.assign({}, op.nodeV),
+      nodeV: Object.assign({}, op.nodeV, peakV),
       currents: Object.assign({}, op.currents, currents),
       power: Object.assign({}, op.power, power),
-      steady: true
+      steady: true,
+      peak: true
     };
     return { op: steadyOp, nodes: nodes.slice(0, 4), powers: powers.slice(0, 2) };
   }
