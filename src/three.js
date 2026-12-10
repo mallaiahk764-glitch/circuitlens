@@ -9,6 +9,7 @@
   const CL = (window.CL = window.CL || {});
 
   const D2R = Math.PI / 180;
+  const isGnd = (n) => /^(gnd|0|ground|earth|vss|neg)$/i.test(String(n || ''));
 
   /* ------------------------------ 3D matics ------------------------------ */
   function rot(p, ax, ay) {
@@ -170,12 +171,38 @@
      orthogonally between the two nodes it joins — the same path the schematic
      draws, so the 3D view and the schematic cannot disagree. */
   function trace(p0, p1, y, width, color) {
+    /* A trace is a raised strip of copper, not a decal. As a `flat` quad it
+       skipped backface culling and had zero height, so the board slab — sorted
+       behind it but painted over it — buried the entire wiring layer, and the
+       board looked like loose parts on green felt. Build it as a real solid
+       standing proud of the laminate so the depth sort and the cull both treat
+       it like the metal it is. */
     const dx = p1[0] - p0[0], dz = p1[2] - p0[2];
     const len = Math.hypot(dx, dz);
     if (len < 0.01) return [];
     const cx = (p0[0] + p1[0]) / 2, cz = (p0[2] + p1[2]) / 2;
     const ang = Math.atan2(dz, dx);
-    return quadOnBoard(cx, y, cz, len, width, ang, color);
+    const THICK = 1.4;                       /* how far the copper stands up */
+    const faces = [];
+    /* two long sides + two ends, built between the top and bottom planes */
+    const side = (u0, v0, u1, v1) => {
+      const c = Math.cos(ang), sn = Math.sin(ang);
+      const P = (u, v, yv) => [cx + u * c - v * sn, yv, cz + u * sn + v * c];
+      faces.push({
+        pts: [P(u0, v0, y - THICK), P(u1, v1, y - THICK), P(u1, v1, y), P(u0, v0, y)],
+        color: tint(color, 0.82)
+      });
+    };
+    const hw = width / 2, hl = len / 2;
+    side(-hl, -hw, hl, -hw);
+    side(hl, -hw, hl, hw);
+    side(hl, hw, -hl, hw);
+    side(-hl, hw, -hl, -hw);
+    /* the visible top surface */
+    const c = Math.cos(ang), sn = Math.sin(ang);
+    const P = (u, v) => [cx + u * c - v * sn, y - THICK, cz + u * sn + v * c];
+    faces.push({ pts: [P(-hl, -hw), P(hl, -hw), P(hl, hw), P(-hl, hw)], color: tint(color, 1.06) });
+    return faces;
   }
 
   /* axis-aligned or rotated quad lying in the board plane */
@@ -190,13 +217,8 @@
   }
 
   function pad(cx, cz, r, y, color) {
-    const pts = [];
-    const N = 8;
-    for (let i = 0; i < N; i++) {
-      const a = (i / N) * Math.PI * 2;
-      pts.push([cx + Math.cos(a) * r, y, cz + Math.sin(a) * r]);
-    }
-    return [{ pts, color: color || '#c8a24a', kind: 'pad', flat: true }];
+    /* a raised solder pad: a real disc with a rim, not a flat decal */
+    return cyl(cx, y - 0.9, cz, r, 1.8, color || '#c8a24a', 'y');
   }
 
   /* route A->B with one bend, matching the schematic's orthogonal style */
@@ -337,16 +359,12 @@
         }
       }
       labels.push({ id: c.id, at: [mid[0], -H / 2 - 24, mid[2]] });
-      // a copper trace runs from node to node beneath this device
+      // pads under this device's own two terminals; the wiring itself is
+      // routed once per NODE below, so parts really share a net
       {
         const nodeA = layout && layout.net && layout.net.uf ? layout.net.uf.find(c.from) : null;
         const nodeB = layout && layout.net && layout.net.uf ? layout.net.uf.find(c.to) : null;
         const yTrace = -H / 2 + 0.7;
-        for (const seg of orthoPath(A, B)) { /* placeholder to keep shape */ }
-        const path = orthoPath(A, B);
-        for (let i = 0; i + 1 < path.length; i++) {
-          traceList.push(...trace(path[i], path[i + 1], yTrace, 2.6, '#a8762f'));
-        }
         /* Key by the part's OWN drawn endpoints, not only by the contracted
            net name. An ideal source makes its two terminals one electrical
            node, so several parts share a contracted key — the last one to be
@@ -371,6 +389,90 @@
         });
       }
     }
+    /* ---- layer 2: real copper. One run per electrical net. -------------- *
+     * The old code drew a short trace underneath each part, so the board had
+     * no visible wiring at all: every run was hidden by the body standing on
+     * it, and parts that share a node never appeared to touch. Copper is a
+     * property of a NET, not of a component, so it is routed once per node
+     * across every pin that lands on that node.                                */
+    {
+      const yTrace = -H / 2 + 0.65;
+      const W_TRACE = 3.2;
+      const COPPER = '#c9942f';
+      const GROUND = '#9a7a34';      /* a slightly duller pour for the return */
+
+      /* group pin positions by the electrical node they resolve to */
+      const nets = {};
+      for (const p of layout.comps) {
+        if (p.missing) continue;
+        const uf = layout.net && layout.net.uf;
+        const keyA = uf ? uf.find(p.c.from) : p.c.from;
+        const keyB = uf ? uf.find(p.c.to) : p.c.to;
+        const A2 = toBoard(p.a), B2 = toBoard(p.b);
+        (nets[keyA] = nets[keyA] || { pts: [], name: p.c.from }).pts.push(A2);
+        (nets[keyB] = nets[keyB] || { pts: [], name: p.c.to }).pts.push(B2);
+      }
+
+      /* every midpoint between adjacent component rows, plus just beyond the
+         outermost rows, is fair game for a bus */
+      const partZ = [];
+      for (const p of layout.comps) if (!p.missing) partZ.push((p.a.y - layout.height / 2) * S, (p.b.y - layout.height / 2) * S);
+      partZ.sort((m, n) => m - n);
+      const gapCandidates = [];
+      for (let i = 0; i + 1 < partZ.length; i++) {
+        const d = partZ[i + 1] - partZ[i];
+        if (d > 14) gapCandidates.push((partZ[i] + partZ[i + 1]) / 2);
+      }
+      if (partZ.length) {
+        gapCandidates.push(partZ[0] - 16);
+        gapCandidates.push(partZ[partZ.length - 1] + 16);
+      }
+
+      const seg = (p0, p1, color) => {
+        if (Math.hypot(p1[0] - p0[0], p1[2] - p0[2]) < 0.4) return;
+        traceList.push(...trace(p0, p1, yTrace, W_TRACE, color));
+      };
+
+      for (const k in nets) {
+        const pins = nets[k].pts;
+        if (pins.length < 2) continue;                 /* a lone pin needs no wire */
+        const colour = isGnd(nets[k].name) ? GROUND : COPPER;
+
+        /* A net is drawn as a bus in the gap BETWEEN component rows, never
+           along one. Parts standing on the same row would otherwise sit on top
+           of their own track and hide it. Choosing the bus line from a set of
+           candidate gaps (and preferring the one closest to the pins) keeps
+           the copper in open laminate where it can actually be seen. */
+        const rowOf = (z) => Math.round(z / 6) * 6;
+        const occupied = new Set(pins.map((q) => rowOf(q[2])));
+        const mid = pins.reduce((t, q) => t + q[2], 0) / pins.length;
+        let gapZ = null, bestGap = Infinity;
+        for (const g of gapCandidates) {
+          if (occupied.has(g)) continue;                   /* a row, not a gap */
+          const d = Math.abs(g - mid);
+          if (d < bestGap) { bestGap = d; gapZ = g; }
+        }
+        if (gapZ === null) gapZ = mid;                     /* degenerate case */
+
+        /* Build the bus as a CHAIN of segments, one per consecutive pin, in x
+           order. Drawing a single long bus plus separate drops left hairline
+           gaps where a drop met the bus — the picture looked wired but the
+           pins were not actually joined. A chain cannot have a gap. */
+        const ordered = pins.slice().sort((m, n) => m[0] - n[0] || m[2] - n[2]);
+        for (let i = 0; i + 1 < ordered.length; i++) {
+          const A2 = ordered[i], B2 = ordered[i + 1];
+          const ax = A2[0], az = gapZ, bx = B2[0], bz = gapZ;
+          if (Math.abs(az - A2[2]) > 1.5) seg(A2, [ax, yTrace, az], colour);   /* drop */
+          if (Math.abs(bz - B2[2]) > 1.5) seg(B2, [bx, yTrace, bz], colour);   /* drop */
+          seg([ax, yTrace, az], [bx, yTrace, bz], colour);                     /* bus run */
+        }
+        if (ordered.length === 1) seg(ordered[0], [ordered[0][0], yTrace, gapZ], colour);
+
+        /* make the shared connection unmistakable: a junction pad at every pin */
+        for (const q of pins) padList.push(...pad(q[0], q[2], 4.4, yTrace + 0.05, '#e8c877'));
+      }
+    }
+
     /* ---- turn the solved currents into walkable polylines ---------------- */
     /* Conventional current direction for each part: from its `from` pin to its
        `to` pin when the solver says the current is positive. Electrons move the
