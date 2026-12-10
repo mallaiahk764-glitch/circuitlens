@@ -201,3 +201,24 @@ key (403 kept on the error), a SAFETY block, and the bounded-fallback bug.
 A separate browser harness stubs `fetch` with a delayed `ReadableStream` to
 prove the bubble really grows mid-answer — a mocked body delivered all at
 once would pass even if the UI only painted once at the end.
+
+### The tutor handle: one control, one place
+
+The drawer's close ✕ was always in the header. What the student saw was a
+chat bubble: the floating button moved to the header when the drawer
+opened, landed on the exact same pixel as the ✕ and kept a higher
+z-index, so it covered the very control it was duplicating. Any two
+controls that share space will do this eventually — the fix is layout,
+not z-index roulette.
+
+There is now a single handle on the right edge, labelled **Tutor** when
+the drawer is shut and **Close** when it is open, sliding with the
+drawer. The header keeps its own Close button (word plus X). Escape
+closes the drawer too, because that is the shortcut people try first.
+
+On a phone the drawer covers the screen, so the handle hides and the
+header's Close is the way out. That exposed a second bug: the header
+stayed one row, pushing the layout viewport to 470 px on a 390 px
+screen. The page scrolled sideways 80 px and every fixed element landed
+off screen. The header now wraps under 720 px, and the suite asserts
+`scrollWidth <= clientWidth` on a phone.
