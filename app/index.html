@@ -1,0 +1,457 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>CircuitLens — photograph a circuit, watch it work</title>
+<meta name="description" content="Upload a photo of a circuit diagram from your textbook. It is rebuilt as a schematic and a 3D board, simulated, and explained with the characteristic curves drawn from the simulation.">
+<meta name="theme-color" content="#080c12">
+<meta property="og:title" content="CircuitLens — photograph a circuit, watch it work">
+<meta property="og:description" content="Photo in, working circuit out: schematic, 3D simulation, characteristic curves and a plain-language explanation.">
+<meta property="og:type" content="website">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230d3b4d'/%3E%3Cpath d='M6 16h5l2-5 3 10 2-5h8' fill='none' stroke='%234cc9f0' stroke-width='2.2' stroke-linejoin='round' stroke-linecap='round'/%3E%3C/svg%3E">
+<style>
+/* ==========================================================================
+   CircuitLens — interface
+   Dark instrument-panel aesthetic: the schematic and 3D board are the subject,
+   everything else recedes.
+   ========================================================================== */
+:root {
+  --bg: #080c12;
+  --bg-2: #0c1219;
+  --panel: #101923;
+  --panel-2: #14202c;
+  --line: #1e2d3d;
+  --line-soft: #17242f;
+  --ink: #e6eef7;
+  --ink-2: #a9c0d6;
+  --ink-3: #6f8499;
+  --cyan: #4cc9f0;
+  --cyan-dim: #2a7f9c;
+  --amber: #ffd166;
+  --pink: #f72585;
+  --green: #06d6a0;
+  --red: #ff6b6b;
+  --radius: 14px;
+  --shadow: 0 18px 48px rgba(0, 0, 0, .55);
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  background:
+    radial-gradient(1200px 600px at 15% -8%, rgba(76, 201, 240, .11), transparent 62%),
+    radial-gradient(900px 500px at 92% 4%, rgba(247, 37, 133, .07), transparent 60%),
+    var(--bg);
+  color: var(--ink);
+  font: 15px/1.55 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+  min-height: 100vh;
+  -webkit-font-smoothing: antialiased;
+}
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+a { color: var(--cyan); }
+
+/* ------------------------------- shell -------------------------------- */
+.wrap { max-width: 1280px; margin: 0 auto; padding: 22px 20px 90px; }
+
+header.top { display: flex; align-items: center; gap: 14px; margin-bottom: 22px; }
+.logo {
+  width: 40px; height: 40px; border-radius: 11px; flex: none;
+  background: linear-gradient(145deg, #1b6d8c, #0d3b4d);
+  border: 1px solid #2d8cad;
+  display: grid; place-items: center; box-shadow: 0 0 22px rgba(76, 201, 240, .26);
+}
+.logo svg { width: 22px; height: 22px; }
+.brand { display: flex; flex-direction: column; }
+.brand b { font-size: 17px; letter-spacing: -.2px; }
+.brand span { font-size: 12px; color: var(--ink-3); letter-spacing: .3px; }
+.top-right { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+
+/* ------------------------------- cards -------------------------------- */
+.card {
+  background: linear-gradient(180deg, var(--panel), var(--bg-2));
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+}
+.card-pad { padding: 16px; }
+h2, h3, h4 { margin: 0; letter-spacing: -.15px; }
+h3 { font-size: 14.5px; color: var(--ink); }
+.sub { font-size: 12.5px; color: var(--ink-3); }
+
+/* ---------------------------- intake zone ----------------------------- */
+.intake { display: grid; grid-template-columns: 1.05fr .95fr; gap: 16px; margin-bottom: 18px; }
+@media (max-width: 900px) { .intake { grid-template-columns: 1fr; } }
+
+#dropzone {
+  cursor: pointer; position: relative; overflow: hidden;
+  border: 1.5px dashed #274257;
+  border-radius: var(--radius);
+  background: linear-gradient(180deg, rgba(20, 32, 44, .85), rgba(10, 16, 22, .9));
+  min-height: 210px; display: grid; place-items: center; text-align: center;
+  padding: 22px; transition: border-color .18s, background .18s, transform .18s;
+}
+#dropzone:hover, #dropzone.drag {
+  border-color: var(--cyan); background: linear-gradient(180deg, rgba(24, 48, 64, .9), rgba(10, 16, 22, .92));
+}
+#dropzone .dz-icon { color: var(--cyan); opacity: .9; margin-bottom: 8px; }
+#dropzone b { font-size: 15.5px; }
+#dropzone p { margin: 6px 0 0; font-size: 12.5px; color: var(--ink-3); }
+#dropzone .kbd {
+  display: inline-block; margin-top: 10px; font-size: 11px; color: var(--ink-2);
+  border: 1px solid var(--line); border-radius: 6px; padding: 2px 7px; background: #0a1017;
+}
+#preview { display: none; }
+#preview.has {
+  display: block; position: relative; border-radius: 12px; overflow: hidden;
+  border: 1px solid var(--line); max-height: 210px;
+}
+#preview img { display: block; width: 100%; height: 210px; object-fit: contain; background: #05090d; }
+/* When a photo is showing, the dropzone collapses its centred grid so the
+   preview fills it, and the action bar overlays the bottom edge. */
+#dropzone.has-photo { display: block; padding: 0; border-style: solid; border-color: var(--line); cursor: default; }
+#dropzone.has-photo #dropzone-inner { display: none; }
+#dropzone.has-photo #preview {
+  display: block; width: 100%; height: 100%; min-height: 210px;
+  max-height: none; border: 0; border-radius: var(--radius);
+}
+#dropzone.has-photo #preview img { width: 100%; height: 100%; min-height: 210px; object-fit: contain; }
+.pv-bar {
+  position: absolute; left: 0; right: 0; bottom: 0;
+  display: flex; gap: 8px; justify-content: space-between; align-items: center;
+  padding: 10px; background: linear-gradient(180deg, rgba(5,9,13,0), rgba(5,9,13,.88) 42%);
+}
+.pv-bar .btn { backdrop-filter: blur(6px); }
+.pv-remove { border-color: #6b2b33; color: #ffd9dd; background: rgba(60, 16, 22, .82); }
+.pv-remove:hover { border-color: #a83a48; background: rgba(84, 20, 28, .92); color: #fff; }
+@media (max-width: 520px) {
+  .pv-bar { padding: 8px; }
+  .pv-bar .btn { font-size: 11px; padding: 5px 9px; }
+}
+.scanline {
+  position: absolute; left: 0; right: 0; height: 34%;
+  background: linear-gradient(180deg, transparent, rgba(76, 201, 240, .28), transparent);
+  animation: scan 2.1s linear infinite;
+}
+@keyframes scan { 0% { top: -34%; } 100% { top: 100%; } }
+body.busy .scanline { display: block; }
+body:not(.busy) .scanline { display: none; }
+
+.ask { padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+.ask label { font-size: 12px; color: var(--ink-3); text-transform: uppercase; letter-spacing: .8px; }
+.ask-row { display: flex; gap: 8px; }
+input[type=text], textarea {
+  width: 100%; background: #0a1017; color: var(--ink); border: 1px solid var(--line);
+  border-radius: 10px; padding: 10px 12px; font: inherit; font-size: 13.5px; outline: none;
+}
+input[type=text]:focus, textarea:focus { border-color: var(--cyan-dim); box-shadow: 0 0 0 3px rgba(76, 201, 240, .12); }
+.btn {
+  appearance: none; border: 1px solid var(--line); background: #131d27; color: var(--ink);
+  border-radius: 10px; padding: 9px 14px; font: inherit; font-size: 13px; cursor: pointer;
+  transition: background .15s, border-color .15s, transform .1s;
+  white-space: nowrap;
+}
+.btn:hover { background: #18242f; border-color: #2a3f52; }
+.btn:active { transform: translateY(1px); }
+.btn.primary { background: linear-gradient(180deg, #1c7fa1, #145d77); border-color: #2b9dc4; font-weight: 600; }
+.btn.primary:hover { background: linear-gradient(180deg, #2192b8, #176b89); }
+.btn.tiny { padding: 4px 9px; font-size: 11.5px; border-radius: 7px; }
+.btn.on { background: #12384a; border-color: var(--cyan-dim); color: var(--cyan); }
+
+.status { font-size: 12.5px; color: var(--ink-3); min-height: 18px; }
+.status.ok { color: var(--green); }
+.status.warn { color: var(--amber); }
+
+/* --------------------------- library rail ----------------------------- */
+.library { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 4px; margin-bottom: 18px; scrollbar-width: thin; }
+.library::-webkit-scrollbar { height: 6px; }
+.library::-webkit-scrollbar-thumb { background: #1e2d3d; border-radius: 3px; }
+.lib {
+  flex: none; text-align: left; background: #0e161e; border: 1px solid var(--line);
+  border-radius: 11px; padding: 9px 13px; cursor: pointer; color: var(--ink); font: inherit;
+  transition: border-color .15s, background .15s;
+}
+.lib:hover { border-color: var(--cyan-dim); background: #12202b; }
+.lib-t { display: block; font-size: 12.5px; font-weight: 600; white-space: nowrap; }
+.lib-s { display: block; font-size: 10.5px; color: var(--ink-3); white-space: nowrap; }
+
+/* ------------------------------ result -------------------------------- */
+#result { display: none; }
+#result.has { display: block; }
+.result-head { display: flex; align-items: flex-end; gap: 12px; margin: 4px 0 14px; flex-wrap: wrap; }
+#resultTitle { font-size: 21px; letter-spacing: -.4px; }
+#resultTopic { font-size: 12.5px; color: var(--ink-3); }
+
+.stage { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }
+@media (max-width: 980px) { .stage { grid-template-columns: 1fr; } }
+
+.pane { display: flex; flex-direction: column; min-height: 380px; overflow: hidden; }
+.pane-head {
+  display: flex; align-items: center; gap: 8px; padding: 11px 14px;
+  border-bottom: 1px solid var(--line-soft); flex: none;
+}
+.pane-head h3 { margin-right: auto; }
+.pane-body { flex: 1; position: relative; min-height: 0; }
+#schematic { padding: 10px; height: 100%; display: grid; place-items: center; }
+#schematic svg path, #schematic svg line { vector-effect: non-scaling-stroke; }
+#schematic svg { width: 100%; height: auto; max-height: 100%; }
+#view3d { display: block; width: 100%; height: 100%; min-height: 330px; background:
+  radial-gradient(600px 300px at 50% 30%, rgba(30, 58, 74, .5), transparent 70%); touch-action: none; }
+.cam-bar { display: flex; gap: 6px; }
+#readings { display: flex; flex-wrap: wrap; gap: 7px; padding: 10px 14px; border-top: 1px solid var(--line-soft); }
+.rd {
+  display: flex; flex-direction: column; background: #0a1219; border: 1px solid var(--line-soft);
+  border-radius: 9px; padding: 6px 10px; min-width: 78px;
+}
+.rd-n { font-size: 10px; color: var(--ink-3); text-transform: uppercase; letter-spacing: .6px; }
+.rd-v { font-size: 14px; font-weight: 650; font-variant-numeric: tabular-nums; color: var(--cyan); }
+.rd.small .rd-v { font-size: 12.5px; color: var(--amber); }
+.rd.warn { color: var(--amber); border-color: #3a2f18; }
+
+#waveform { padding: 0 14px 8px; }
+.wave-legend { font-size: 10.5px; color: var(--ink-3); display: flex; align-items: center; gap: 5px; }
+.wave-legend .k { width: 10px; height: 2px; border-radius: 1px; display: inline-block; margin-left: 7px; }
+.wave-legend .k.in { background: #4cc9f0; }
+.wave-legend .k.out { background: #ffd166; }
+
+/* sim controls */
+.simbar { display: flex; align-items: center; gap: 14px; padding: 9px 14px; border-top: 1px solid var(--line-soft); flex-wrap: wrap; }
+.seg { display: flex; gap: 3px; background: #0a1219; border: 1px solid var(--line-soft); border-radius: 9px; padding: 3px; }
+.seg button {
+  border: 0; background: transparent; color: var(--ink-3); font: inherit; font-size: 11.5px;
+  padding: 4px 9px; border-radius: 6px; cursor: pointer;
+}
+.seg button.on { background: #16323f; color: var(--cyan); }
+.slider { display: flex; align-items: center; gap: 7px; font-size: 11.5px; color: var(--ink-3); }
+.slider input[type=range] { width: 96px; accent-color: #2b9dc4; }
+.slider output { color: var(--ink-2); font-variant-numeric: tabular-nums; min-width: 52px; }
+
+/* charts */
+.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(430px, 1fr)); gap: 16px; margin-bottom: 16px; }
+@media (max-width: 560px) { .charts { grid-template-columns: 1fr; } }
+.chart { padding: 13px 14px 10px; display: flex; flex-direction: column; }
+.chart-head { display: flex; align-items: center; gap: 10px; margin-bottom: 4px; }
+.chart-head h3 { margin-right: auto; font-size: 13.5px; }
+.chart-body svg { max-height: 300px; }
+figcaption { font-size: 11.8px; color: var(--ink-3); margin-top: 6px; line-height: 1.45; }
+
+/* explanation */
+.cols { display: grid; grid-template-columns: 1.35fr 1fr; gap: 16px; margin-bottom: 16px; }
+@media (max-width: 900px) { .cols { grid-template-columns: 1fr; } }
+#explain { padding: 16px; }
+.steps { margin: 0 0 12px; padding-left: 22px; counter-reset: step; }
+.steps li { margin-bottom: 9px; color: #d3e2f0; font-size: 13.8px; line-height: 1.6; }
+.steps li::marker { color: var(--cyan); font-weight: 700; }
+.analogy {
+  background: rgba(76, 201, 240, .07); border: 1px solid #1d4051; border-radius: 10px;
+  padding: 11px 13px; font-size: 13.2px; color: #cfe6f2; margin: 12px 0;
+}
+.kp { margin: 6px 0 12px; padding-left: 20px; }
+.kp li { font-size: 13px; color: var(--ink-2); margin-bottom: 5px; }
+.eqs { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 12px; }
+.eqs code {
+  background: #0a1219; border: 1px solid var(--line); border-radius: 7px;
+  padding: 5px 9px; font-size: 12.2px; color: var(--amber); font-family: ui-monospace, monospace;
+}
+.tip { font-size: 12.5px; color: var(--ink-2); border-left: 2px solid var(--pink); padding-left: 10px; }
+h4 { font-size: 12px; text-transform: uppercase; letter-spacing: .8px; color: var(--ink-3); margin: 14px 0 4px; }
+.empty { color: var(--ink-3); font-size: 13px; padding: 14px; text-align: center; }
+
+/* table */
+.tbl-wrap { padding: 4px 0 0; overflow: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 12.8px; }
+th {
+  text-align: left; padding: 8px 12px; font-size: 10.5px; text-transform: uppercase;
+  letter-spacing: .7px; color: var(--ink-3); border-bottom: 1px solid var(--line); font-weight: 600;
+}
+td { padding: 7px 12px; border-bottom: 1px solid var(--line-soft); color: var(--ink-2); }
+tr.hi td { background: rgba(76, 201, 240, .09); color: var(--ink); }
+tr.hi td:first-child { box-shadow: inset 2px 0 0 var(--cyan); }
+
+/* key row */
+.keyrow { display: flex; gap: 8px; align-items: center; padding: 10px 14px; border-top: 1px solid var(--line-soft); }
+.keyrow input { flex: 1; font-size: 12px; }
+.keyrow .hint { font-size: 10.8px; color: var(--ink-3); }
+
+/* toast */
+#toast {
+  position: fixed; left: 50%; bottom: 26px; transform: translate(-50%, 20px);
+  background: #16222e; border: 1px solid #2a3f52; color: var(--ink);
+  padding: 10px 16px; border-radius: 10px; font-size: 13px; opacity: 0; pointer-events: none;
+  transition: opacity .2s, transform .2s; box-shadow: var(--shadow); z-index: 50; max-width: 90vw;
+}
+#toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+footer.foot { margin-top: 30px; font-size: 11.5px; color: #4d5f70; text-align: center; }
+
+/* correction panel */
+.corrector { margin-bottom: 16px; overflow: hidden; }
+.corr-head { display: flex; align-items: baseline; gap: 10px; padding: 12px 14px 6px; flex-wrap: wrap; }
+.corr-head b { font-size: 13px; }
+table.corr th { padding: 6px 12px; }
+table.corr td { padding: 5px 12px; vertical-align: middle; }
+table.corr input.cv {
+  width: 100px; background: #0a1017; color: var(--amber); border: 1px solid var(--line);
+  border-radius: 6px; padding: 4px 7px; font: inherit; font-size: 12px;
+  font-family: ui-monospace, monospace; outline: none;
+}
+table.corr input.cv:focus { border-color: var(--cyan-dim); color: var(--ink); }
+td.small { font-size: 11.5px; color: var(--ink-3); }
+.corr-foot { display: flex; align-items: center; gap: 12px; padding: 10px 14px 13px; }
+
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header class="top">
+    <div class="logo" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="#8fe6ff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M2 12h4l2-5 3 10 2.5-7 2 5H22"/>
+      </svg>
+    </div>
+    <div class="brand">
+      <b>CircuitLens</b>
+      <span>photograph a circuit &middot; see it run &middot; understand it</span>
+    </div>
+    <div class="top-right">
+      <button class="btn tiny" id="keyBtnToggle" title="Add your own AI key">Use my key</button>
+    </div>
+  </header>
+
+  <section class="intake">
+    <div id="dropzone" tabindex="0" role="button" aria-label="Upload a photo of a circuit diagram">
+      <div id="dropzone-inner">
+        <div class="dz-icon">
+          <svg width="38" height="38" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 7h3l1.5-2h7L17 7h3a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1Z"/>
+            <circle cx="12" cy="13" r="3.4"/>
+          </svg>
+        </div>
+        <b>Photograph the textbook page</b>
+        <p>Tap to choose a photo, or drag one here.<br>Circuit diagrams, worked examples, figures — all fine.</p>
+        <span class="kbd">Ctrl / ⌘ + V to paste a screenshot</span>
+      </div>
+      <div id="preview"></div>
+    </div>
+
+    <div class="card ask">
+      <label for="describe">Or describe it</label>
+      <div class="ask-row">
+        <input type="text" id="describe" placeholder="e.g. half wave rectifier, zener regulator, common emitter amplifier">
+        <button class="btn primary" id="readBtn">Find</button>
+      </div>
+      <div class="status" id="status">Ready.</div>
+      <div class="keyrow" id="keyrow" hidden>
+        <input type="password" id="keyInput" placeholder="Gemini / OpenAI / Claude API key (stays in this browser)">
+        <button class="btn tiny" id="keyBtn">Save</button>
+        <button class="btn tiny" id="keyTest" title="Send one tiny test request with this key">Test</button>
+      </div>
+      <div class="hint" style="font-size:11px;color:var(--ink-3)">
+        Without an API key the built-in library below still works fully — every circuit is really simulated.
+      </div>
+    </div>
+  </section>
+
+  <div class="library" id="library" aria-label="Built-in circuits"></div>
+
+  <section id="result">
+    <div class="result-head">
+      <div>
+        <div id="resultTitle">—</div>
+        <div id="resultTopic"></div>
+      </div>
+    </div>
+
+    <div class="stage">
+      <div class="card pane">
+        <div class="pane-head">
+          <h3>Schematic</h3>
+          <span class="sub">what the book drew</span>
+        </div>
+        <div class="pane-body"><div id="schematic"></div></div>
+        <div id="readings"></div>
+      </div>
+
+      <div class="card pane">
+        <div class="pane-head">
+          <h3>3D board</h3>
+          <span class="sub">same circuit, built</span>
+          <div class="cam-bar">
+            <button class="btn tiny on" id="spinBtn" data-cam="spin">Spin</button>
+            <button class="btn tiny" data-cam="top">Top</button>
+            <button class="btn tiny" data-cam="front">Front</button>
+            <button class="btn tiny" data-cam="reset">Reset</button>
+          </div>
+        </div>
+        <div class="pane-body"><svg id="view3d" viewBox="0 0 640 460" preserveAspectRatio="xMidYMid meet"></svg></div>
+        <div id="waveform"></div>
+        <div class="simbar">
+          <div class="seg">
+            <button data-wave="dc" class="on">DC</button>
+            <button data-wave="sine">Sine</button>
+            <button data-wave="square">Square</button>
+          </div>
+          <div class="slider">f <input type="range" id="freq" min="0.5" max="4" step="0.02" value="1.7">
+            <output id="freqOut">50 Hz</output></div>
+          <div class="slider">× <input type="range" id="amp" min="0.2" max="2" step="0.05" value="1">
+            <output id="ampOut">1.00×</output></div>
+          <button class="btn tiny" id="playBtn">❚❚ Pause</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card corrector" id="corrector"></div>
+
+    <div class="charts" id="charts"></div>
+
+    <div class="cols">
+      <div class="card" style="overflow:hidden">
+        <div class="pane-head">
+          <h3>How it works</h3>
+          <span class="sub" id="explainSrc">step by step</span>
+          <button class="btn tiny" id="deepBtn" title="Ask the AI to explain this exact circuit">Explain deeper</button>
+        </div>
+        <div id="explain"></div>
+      </div>
+      <div class="card" style="overflow:hidden">
+        <div class="pane-head"><h3>Every part</h3><span class="sub">solver output</span></div>
+        <div class="tbl-wrap"><table id="table"></table></div>
+      </div>
+    </div>
+  </section>
+
+  <footer class="foot">
+    Every curve and reading on this page is computed by a circuit solver running in your browser —
+    not drawn by hand. Node voltages are solved from the actual component values.
+  </footer>
+</div>
+
+<div id="toast" role="status" aria-live="polite"></div>
+<input type="file" id="file" accept="image/*" hidden>
+
+<script>
+  // "Use my key" toggle
+  document.getElementById('keyBtnToggle').addEventListener('click', function () {
+    var row = document.getElementById('keyrow');
+    row.hidden = !row.hidden;
+    if (!row.hidden) document.getElementById('keyInput').focus();
+  });
+</script>
+<script>
+(function(){
+var BASE='https://mallaiahk764-glitch.github.io/circuitlens/app/';
+var CH=['p0.txt','p1.txt','p2.txt','p3.txt','p4.txt','p5.txt'];
+function mb(t){return fetch(BASE+t,{cache:'no-store'}).then(function(r){if(!r.ok)throw new Error('chunk '+t+' '+r.status);return r.text();});}
+Promise.all(CH.map(mb)).then(function(parts){
+  var b64=parts.join('').replace(/\s+/g,'');
+  var s=atob(b64),n=s.length,u=new Uint8Array(n);
+  for(var i=0;i<n;i++)u[i]=s.charCodeAt(i);
+  return new Response(new Blob([u]).stream().pipeThrough(new DecompressionStream('gzip'))).text();
+}).then(function(src){(0,eval)(src);if(typeof window.__clBoot==='function')window.__clBoot();})
+.catch(function(e){document.title='CircuitLens (load error)';var d=document.getElementById('status');if(d)d.textContent='Could not load the app: '+e.message;console.error(e);});
+})();
+</script>
+
+</body>
+</html>
