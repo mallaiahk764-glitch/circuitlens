@@ -351,6 +351,22 @@ def main():
         # page to prove the hot path is no longer the slow one.
         check('the transfer curve solves in under 150 ms', speed < 150, num(speed, 1))
 
+        # ---- the page must be the BUILT page, not the source template -------
+        # A deploy once published dev/index.html to the site root: it loaded,
+        # showed no errors, and was an empty shell because /src/*.js 404s under
+        # a project-site URL. These four checks fail on that shell.
+        built = pg.evaluate("""() => ({
+          inlineStyle: document.querySelectorAll('style').length,
+          loader: !!document.querySelector('script[src*="src/"]'),
+          hasApp: typeof CL !== 'undefined' && !!(CL.ui && CL.store && CL.auth),
+          styled: getComputedStyle(document.body).backgroundColor
+        })""")
+        check('the page ships its stylesheet inline', built['inlineStyle'] >= 1, built['inlineStyle'])
+        check('the page does not depend on external /src scripts', built['loader'] is False)
+        check('the app modules are present', built['hasApp'])
+        check('the page actually renders dark, not an unstyled shell',
+              'rgb(8, 12, 18)' in (built['styled'] or ''), built['styled'])
+
         # a bare DC supply must never be turned into a 50 Hz sine
         dc = pg.evaluate("""() => {
           const c = CL.ui.State.circuit.components.find(x => x.id === 'V3');
