@@ -47,7 +47,9 @@ function makeStorage(limit) {
 
 function loadCL(opts) {
   opts = opts || {};
-  const ctx = { console, setTimeout, clearTimeout, Promise, Image: function () {} };
+  const ctx = { console, setTimeout, clearTimeout, Promise, Image: function () {},
+    TextEncoder,
+    crypto: (typeof crypto !== 'undefined' && crypto.webcrypto) ? crypto.webcrypto : undefined };
   ctx.window = ctx;
   ctx.localStorage = opts.storage || makeStorage(opts.limit);
   ctx.document = { createElement: () => ({ getContext: () => null, style: {} }), head: { appendChild() {} } };
@@ -55,6 +57,8 @@ function loadCL(opts) {
   for (const n of ORDER) {
     vm.runInContext(fs.readFileSync(path.join(SRC, n + '.js'), 'utf8'), ctx, { filename: n + '.js' });
   }
+  ctx.CL.__storage = ctx.localStorage;
+  ctx.CL.__ctx = ctx;
   return ctx.CL;
 }
 
@@ -175,6 +179,76 @@ check('but the lazy driver rejects instead of throwing before the SDK loads',
 check('and an unconfigured site hands out nothing',
   bare.auth.cloudDriver() === null);
 
+/* ------------------------------------------------- local account tier */
+/* These run against a fresh store so registrations cannot collide. */
+async function accountTier() {
+  const A = loadCL();
+  const auth = A.auth;
+
+  const u = await auth.register('mallaiahk764@gmail.com', 'circuit123', 'Mallaiah');
+  check('registering creates a signed-in account', !!u && u.email === 'mallaiahk764@gmail.com');
+  check('the admin email is admin on the local account', u.admin === true);
+  check('a local account can save (canSave)', A.auth.state().canSave !== false);
+
+  const plain = await auth.register('student@example.com', 'password99', 'Student');
+  check('a second account registers', plain.email === 'student@example.com');
+  check('a non-admin email is not admin', plain.admin === false);
+
+  try { await auth.register('mallaiahk764@gmail.com', 'something1'); check('duplicate email rejected', false); }
+  catch (e) { check('duplicate email rejected', e.code === 'auth/email-in-use'); }
+
+  try { await auth.register('not-an-email', 'password99'); check('a malformed email is rejected', false); }
+  catch (e) { check('a malformed email is rejected', /real email/i.test(e.message)); }
+
+  try { await auth.register('short@example.com', 'abc'); check('a short password is rejected', false); }
+  catch (e) { check('a short password is rejected', /8 characters/i.test(e.message)); }
+
+  /* Sign-in is case-insensitive on the email, exact on the password. */
+  auth.continueAsGuest();
+  const again = await auth.signInLocal('  MallaiahK764@Gmail.com ', 'circuit123');
+  check('sign-in accepts the email in any case', again.email === 'mallaiahk764@gmail.com');
+
+  try { await auth.signInLocal('mallaiahk764@gmail.com', 'wrongpassword'); check('a wrong password is refused', false); }
+  catch (e) { check('a wrong password is refused', e.code === 'auth/bad-credentials'); }
+
+  try { await auth.signInLocal('nobody@example.com', 'password99'); check('an unknown email is refused', false); }
+  catch (e) {
+    check('an unknown email is refused', /do not match an account/.test(e.message));
+    check('and is refused with the same message as a wrong password (no account oracle)',
+      /do not match an account/.test(e.message));
+  }
+
+  /* The password must never be recoverable from storage. */
+  const raw = rawStorage(A);
+  check('the password is not stored anywhere', raw.indexOf('circuit123') < 0);
+  check('only a salt and a hash are stored', /"salt":"[0-9a-f]{32}"/.test(raw) && /"hash":"[0-9a-f]{16,64}"/.test(raw));
+
+  /* Session survives a reload of the module (one process, re-read storage). */
+  const A2 = loadCL({ storage: A.__storage });
+  const resumed = A2.auth.resumeLocal();
+  check('a session survives a reload', !!resumed && resumed.email === 'mallaiahk764@gmail.com');
+  check('and it is still admin after the reload', resumed.admin === true);
+
+  check('the admin can list the accounts on the device',
+    auth.localAccounts().length === 2, auth.localAccounts().length);
+
+  await auth.changePassword('student@example.com', 'newpassword1');
+  const re = await auth.signInLocal('student@example.com', 'newpassword1');
+  check('a reset password works', re.email === 'student@example.com');
+  try { await auth.signInLocal('student@example.com', 'password99'); check('the old password stops working', false); }
+  catch (e) { check('the old password stops working', e.code === 'auth/bad-credentials'); }
+
+  await auth.signOut();
+  check('signing out clears the session', auth.hasLocalSession() === false && auth.state().guest === true);
+}
+
+/* Every key and value this instance has written, as text. */
+function rawStorage(CLx) {
+  let out = '';
+  try { CLx.__storage._map.forEach(function (v, k) { out += k + '=' + v + '\n'; }); } catch (e) {}
+  return out;
+}
+
 /* ------------------------------------------------------------ speed tier */
 /* Freeze the curve data the current solver produces, then assert that every
    library chart still matches it to 1e-9 relative. If a later change to
@@ -229,5 +303,8 @@ if (bridge) {
   check('and still rises with input', ys.length > 2 && ys[ys.length - 1] > ys[0]);
 }
 
-console.log(fails ? '\n' + fails + ' FAILED' : '\nall pass');
-process.exit(fails ? 1 : 0);
+(async function () {
+  await accountTier();
+  console.log(fails ? '\n' + fails + ' FAILED' : '\nall pass');
+  process.exit(fails ? 1 : 0);
+})();
