@@ -153,3 +153,51 @@ moves a plotted number fails the suite instead of shipping.
   D1, C1 and RL hung off the left edge with their traces still on the copper.
   `browser_check.py` now asserts, on two circuits, that every body's projected
   footprint lies inside the slab and that no two bodies are closer than 44 px.
+
+## The tutor runs beside the simulator, never inside it
+
+The tutor is a drawer pinned to the right edge (`body.tutor-open .wrap`
+gains a 430 px right margin above 1100 px). It is deliberately *not* a
+modal: the animation loop, the sliders and the plots keep running while an
+answer streams in, because the student is watching the circuit while
+reading. Anything that pauses the sim to show an answer is wrong.
+
+It answers from the student's own numbers, not from theory. `context()`
+sends the parts, the rounded node voltages and branch currents, the sim
+waveform/frequency/amplitude, and what the student last did; question
+suggestions are generated from those live values ("Why is vin at 12 V?"),
+and each reading card carries a small ask chip that asks about that exact
+reading. `TUTOR_HINT` tells the model to quote those values, predict what
+the simulator will do next, and never invent a part.
+
+- **Streaming is the latency story.** Answers append token by token through
+  `readSse` (Gemini `:streamGenerateContent?alt=sse`, OpenAI and Claude
+  `stream:true`). The first words land in a few hundred ms instead of after
+  the whole reply.
+- **Bounded model fallback.** `geminiStream` widens through the key's model
+  list exactly once, excludes ids it has already tried, and rethrows the
+  last error. An early version re-seeded the list after an empty answer and
+  looped forever — a page-fatal bug that a real test caught after hanging
+  for two minutes. Never allow an unbounded widen-retry.
+- **Every failure names a next step** (`explainFailure`): refused key →
+  press Clear and paste again; rate limit → wait a minute; network → the
+  simulation still works offline; no usable model → use Test in the main
+  panel.
+- **No key is a supported state.** The drawer explains that the simulation
+  is fully usable without it and where to paste one; nothing else changes.
+- **History is per circuit**, keyed `cl_tutor_<circuitId>` in localStorage,
+  last 30 turns, so coming back to a circuit resumes the conversation.
+- **The ask chip is absolutely positioned**, not flexed: `.rd` cards are
+  column-flex, and the first version with `margin-left:auto` stacked the
+  chip onto its own line. It is `opacity:0` until hover on pointer devices
+  and always visible at 26 px under `hover:none` so a phone can tap it.
+- **Clear `streaming` on the DOM too, not just on the model.** The success
+  path originally repainted only when nothing had streamed, so the caret
+  blinked forever under a finished answer. `paintLog()` is now unconditional
+  at the end of a turn.
+
+Nine checks in `accounts.test.js` cover the three wire formats, a refused
+key (403 kept on the error), a SAFETY block, and the bounded-fallback bug.
+A separate browser harness stubs `fetch` with a delayed `ReadableStream` to
+prove the bubble really grows mid-answer — a mocked body delivered all at
+once would pass even if the UI only painted once at the end.
