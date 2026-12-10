@@ -268,7 +268,7 @@
       } catch (e) {
         const m = String((e && e.message) || e);
         err.textContent = /not set up/i.test(m)
-          ? 'Google sign-in needs a Firebase project (see auth/FIREBASE_SETUP.md). The email + password form above works now.'
+          ? 'Google sign-in is not switched on for this site yet. The email and password form above works right now — use that.'
           : /popup|blocked|cancel/i.test(m)
             ? 'The sign-in window was blocked or closed. Try again.'
             : /unauthor|permission|disabled/i.test(m)
@@ -409,7 +409,7 @@
 
       note.appendChild(el('p', 'admin-fine',
         'A static page can only manage accounts created in this browser. ' +
-        'To sign in across devices with Google, finish auth/FIREBASE_SETUP.md — ' +
+        'To sign in across devices with Google, the site owner has to switch it on once — ' +
         'the same admin email then carries over to the cloud library.'));
     }
   }
