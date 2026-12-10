@@ -691,6 +691,235 @@
     ));
   }
 
+  /* ------------------------------ streaming ----------------------------- */
+  /* A tutor that only answers after the whole reply is written feels dead for
+     ten seconds. These three functions stream the text as it is generated, so
+     the student sees the first sentence while the rest is still being made.
+     Each provider uses its own wire format; all three are parsed here rather
+     than in the UI. */
+
+  function readSse(res, onText) {
+    /* Reads a text/event-stream body and feeds every `data:` payload to
+       onText. Returns once the stream ends; resolves with the full text. */
+    var full = '';
+    function handle(raw) {
+      var lines = String(raw).split(/\r?\n/);
+      for (var i = 0; i < lines.length; i++) {
+        var line = lines[i];
+        if (line.slice(0, 5) !== 'data:') continue;
+        var payload = line.slice(5).trim();
+        if (!payload || payload === '[DONE]') continue;
+        var obj;
+        try { obj = JSON.parse(payload); } catch (e) { continue; }
+        var piece = streamPiece(obj);
+        if (piece) { full += piece; onText(piece, full); }
+      }
+    }
+    var hasDecoder = typeof TextDecoder !== 'undefined';
+    if (!res.body || !res.body.getReader || !hasDecoder) {
+      /* No streaming support (old browser, or a runtime without TextDecoder):
+         fall back to the whole body rather than throwing. The student still
+         gets the answer, just not typed out live. */
+      return res.text().then(function (t) { handle(t); return full; });
+    }
+    var reader = res.body.getReader();
+    var dec = new TextDecoder();
+    var buf = '';
+    function pump() {
+      return reader.read().then(function (r) {
+        if (r.done) { if (buf) handle(buf); return full; }
+        buf += dec.decode(r.value, { stream: true });
+        var idx;
+        while ((idx = buf.indexOf('\n\n')) >= 0) {
+          handle(buf.slice(0, idx));
+          buf = buf.slice(idx + 2);
+        }
+        return pump();
+      });
+    }
+    return pump();
+  }
+
+  /* Pull the text out of one streamed event, whatever provider sent it. */
+  function streamPiece(obj) {
+    if (!obj || typeof obj !== 'object') return '';
+    /* Gemini */
+    var gc = obj.candidates && obj.candidates[0];
+    if (gc) {
+      var parts = (gc.content && gc.content.parts) || [];
+      var t = parts.map(function (p) { return p.text || ''; }).join('');
+      if (t) return t;
+      if (gc.finishReason === 'SAFETY') {
+        var se = new Error('the model refused this question on safety grounds');
+        se.code = 'SAFETY';
+        throw se;
+      }
+      return '';
+    }
+    /* OpenAI */
+    if (obj.choices && obj.choices[0]) {
+      var d = obj.choices[0].delta || {};
+      if (d.content) return d.content;
+      return '';
+    }
+    /* Anthropic */
+    if (obj.type === 'content_block_delta' && obj.delta && obj.delta.text) return obj.delta.text;
+    if (obj.type === 'error' && obj.error) {
+      var ae = new Error(obj.error.message || 'stream error');
+      ae.code = obj.error.type;
+      throw ae;
+    }
+    return '';
+  }
+
+  function streamPost(url, body, headers, onText) {
+    return fetch(url, {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json' }, headers || {}),
+      body: JSON.stringify(body)
+    }).then(function (r) {
+      if (!r.ok) {
+        return r.text().then(function (t) {
+          var msg = t.slice(0, 300);
+          try { var j = JSON.parse(t); msg = (j.error && (j.error.message || j.error)) || msg; } catch (e) {}
+          var err = new Error(r.status + ' ' + msg);
+          err.status = r.status;
+          throw err;
+        });
+      }
+      return readSse(r, onText);
+    });
+  }
+
+  /* chat(): a multi-turn conversation about one circuit.
+   *   messages : [{ role: 'user' | 'assistant', content: '…' }]
+   *   ctx      : what the tutor is looking at — the netlist, the live readings,
+   *              what the student just did in the simulator
+   *   onText   : called with (piece, fullSoFar) for every streamed fragment
+   * Resolves with { ok, text, provider, model }. */
+  function chat(question, messages, ctx, key, onText) {
+    key = cleanKey(key);
+    var p = providerOf(key);
+    if (!key) return Promise.reject(new Error('no API key'));
+    var system = TUTOR_HINT + '\n\n' + JSON.stringify(ctx, null, 1).slice(0, 12000);
+    var history = (messages || []).slice(-12).map(function (m) {
+      return { role: m.role === 'assistant' ? 'assistant' : 'user', content: String(m.content || '').slice(0, 4000) };
+    });
+    var cb = function (piece, full) { try { onText && onText(piece, full); } catch (e) {} };
+
+    if (p === 'gemini') {
+      var contents = history.map(function (m) {
+        return { role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] };
+      }).concat([{ role: 'user', parts: [{ text: question }] }]);
+      return geminiStream(key, system, contents, cb).then(function (out) {
+        if (out.model) rememberModel(out.model);
+        return { ok: true, text: out.text, provider: 'gemini', model: out.model };
+      });
+    }
+    if (p === 'anthropic') {
+      return streamPost('https://api.anthropic.com/v1/messages', {
+        model: 'claude-sonnet-4-5',
+        max_tokens: 2048,
+        system: system,
+        stream: true,
+        messages: history.concat([{ role: 'user', content: question }])
+      }, {
+        'x-api-key': key,
+        'anthropic-version': '2023-06-01',
+        'anthropic-dangerous-direct-browser-access': 'true'
+      }, cb).then(function (text) {
+        return { ok: true, text: text, provider: 'anthropic', model: 'claude-sonnet-4-5' };
+      });
+    }
+    /* openai-shaped */
+    return streamPost('https://api.openai.com/v1/chat/completions', {
+      model: 'gpt-4o-mini',
+      temperature: 0.4,
+      stream: true,
+      messages: [{ role: 'system', content: system }].concat(history)
+        .concat([{ role: 'user', content: question }])
+    }, { Authorization: 'Bearer ' + key }, cb).then(function (text) {
+      return { ok: true, text: text, provider: 'openai', model: 'gpt-4o-mini' };
+    });
+  }
+
+  /* Gemini streams over streamGenerateContent; the model list retry logic is
+     the same as the non-streaming path, but only the first usable model is
+     tried with streaming (a tutor answer must start fast). */
+  function geminiStream(key, system, contents, onText) {
+    var models = candidatesFrom(null).slice(0, 3);
+    var i = 0, triedAll = [], widened = false, lastErr = null;
+    function attempt() {
+      if (i >= models.length) {
+        /* ONE widening pass, never more. The first version reset the list and
+           re-entered attempt() with whatever ListModels returned; when that
+           came back empty the same models were queued again and the loop ran
+           forever, firing requests until the page died. */
+        if (widened) {
+          var err = new Error(lastErr ? lastErr.message : 'no usable Gemini model answered for streaming');
+          err.code = lastErr && lastErr.code;
+          err.status = lastErr && lastErr.status;
+          err.tried = triedAll;
+          throw err;
+        }
+        widened = true;
+        return listModels(key).catch(function () { return []; }).then(function (listed) {
+          var wider = candidatesFrom(listed).filter(function (m) { return triedAll.indexOf(m) < 0; });
+          if (!wider.length) {
+            var err2 = new Error(lastErr ? lastErr.message : 'no usable Gemini model answered for streaming');
+            err2.code = lastErr && lastErr.code;
+            err2.status = lastErr && lastErr.status;
+            err2.tried = triedAll;
+            throw err2;
+          }
+          models = wider.slice(0, 3);
+          i = 0;
+          return attempt();
+        });
+      }
+      var model = models[i++];
+      triedAll.push(model);
+      var url = 'https://generativelanguage.googleapis.com/v1beta/models/' + model +
+        ':streamGenerateContent?alt=sse&key=' + encodeURIComponent(key);
+      var body = {
+        systemInstruction: { parts: [{ text: system }] },
+        contents: contents,
+        generationConfig: { temperature: 0.4, maxOutputTokens: 2048 }
+      };
+      return streamPost(url, body, null, onText).then(function (text) {
+        if (!text) throw new Error('the model sent an empty answer');
+        return { text: text, model: model };
+      }).catch(function (e) {
+        var msg = String((e && e.message) || e);
+        lastErr = e;
+        if (/API_KEY_INVALID|API key not valid|PERMISSION_DENIED|SERVICE_DISABLED|^no API key/i.test(msg)) throw e;
+        if (e && (e.code === 'SAFETY' || e.code === 'PROHIBITED_CONTENT' || e.code === 'MAX_TOKENS')) throw e;
+        /* A 404/400 on this model means "try another"; a network failure will
+           fail on the next one too, but the widening pass bounds that. */
+        return attempt();
+      });
+    }
+    return attempt();
+  }
+
+  /* The tutor's standing instructions. Deliberately short: the model already
+     gets the netlist and the live readings, and a long prompt costs latency
+     the student feels. */
+  var TUTOR_HINT = [
+    'You are CircuitLens Tutor, a patient electronics lab partner sitting beside a first-year student.',
+    'You can see the circuit they have open: the netlist, the solved node voltages, the currents and whatever they are doing in the simulator right now.',
+    '',
+    'How to answer:',
+    '- Answer the question that was asked, first, in one or two sentences.',
+    '- Then explain WHY, using the numbers you can see. Quote real values from the operating point instead of generic formulas.',
+    '- Keep it short: 3-6 sentences unless they ask for a walkthrough. A student reading mid-simulation needs the point, not an essay.',
+    '- If they are setting up the simulator and ask something like "what happens if I raise the frequency", predict it from the actual components and tell them what to watch on screen.',
+    '- If their reading looks wrong for what they described, say so plainly and give the likely cause.',
+    '- Plain text only. No markdown headers, no tables, no LaTeX. Short paragraphs, and a dash list only when listing steps.',
+    '- If something cannot be known from the circuit alone, say what extra measurement would settle it.',
+    '- Never invent a component or a value that is not in the netlist.'
+  ].join('\n');
+
   /* A model reply that cannot be turned into a circuit is a normal event
      (blocked photo, refusal, cut-off answer). Say which one it was and what
      the student can do about it, rather than "the model did not return a
@@ -784,6 +1013,9 @@
     read: read,
     generate: generate,
     explain: explain,
+    chat: chat,
+    streamPiece: streamPiece,
+    TUTOR_HINT: TUTOR_HINT,
     test: test,
     sanitise: sanitise,
     extractJson: extractJson
