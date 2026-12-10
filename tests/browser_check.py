@@ -477,6 +477,57 @@ def main():
           return { wave: c.wave, amp: c.amp, value: c.value };
         }""")
         check('5 V supply stays DC', dc['wave'] == 'dc', json.dumps(dc))
+
+        # ---- the tutor handle must stay clickable and never cover its own X --
+        # The first round button parked exactly on top of the drawer's close
+        # button (same pixel, higher z-index), so the ✕ was unreachable and
+        # invisible. These checks fail if any two controls share space again.
+        tab = pg.evaluate("""() => {
+          const t = document.querySelector('#tutorTab');
+          if (!t) return null;
+          const r = t.getBoundingClientRect();
+          return { label: (t.innerText || '').trim().replace(/\\s+/g, ' '),
+                   x: Math.round(r.x), w: Math.round(r.width),
+                   onScreen: r.right <= innerWidth + 1 && r.left >= -1 };
+        }""")
+        check('the tutor has a labelled sidebar handle', bool(tab) and 'Tutor' in tab['label'],
+              tab and tab['label'])
+        check('the handle sits on screen', bool(tab) and tab['onScreen'], tab)
+        pg.click('#tutorTab')
+        pg.wait_for_timeout(500)
+        opened = pg.evaluate("""() => {
+          const d = document.querySelector('#tutorDrawer');
+          const t = document.querySelector('#tutorTab').getBoundingClientRect();
+          const c = document.querySelector('#tutorClose').getBoundingClientRect();
+          const overlap = !(t.right < c.left || c.right < t.left || t.bottom < c.top || c.bottom < t.top);
+          return { open: d.classList.contains('open'), overlap,
+                   expanded: document.querySelector('#tutorTab').getAttribute('aria-expanded'),
+                   label: document.querySelector('#tutorTab').innerText.trim() };
+        }""")
+        check('the handle opens the drawer', opened['open'])
+        check('the open handle says Close', 'Close' in opened['label'], opened['label'])
+        check('the handle never covers the header close button', not opened['overlap'])
+        check('the handle reports aria-expanded', opened['expanded'] == 'true', opened['expanded'])
+        pg.click('#tutorClose')
+        pg.wait_for_timeout(400)
+        check('the header Close button shuts the drawer',
+              not pg.evaluate("() => document.querySelector('#tutorDrawer').classList.contains('open')"))
+        pg.click('#tutorTab')
+        pg.wait_for_timeout(400)
+        pg.keyboard.press('Escape')
+        pg.wait_for_timeout(400)
+        check('Escape also shuts the drawer',
+              not pg.evaluate("() => document.querySelector('#tutorDrawer').classList.contains('open')"))
+
+        # A phone must not scroll sideways, or fixed controls land off screen.
+        pg.set_viewport_size({'width': 390, 'height': 844})
+        pg.wait_for_timeout(700)
+        phone = pg.evaluate("""() => ({ doc: document.documentElement.clientWidth,
+                                         scroll: document.documentElement.scrollWidth,
+                                         tab: (() => { const r = document.querySelector('#tutorTab').getBoundingClientRect();
+                                                       return r.right <= innerWidth + 1 && r.left >= -1; })() })""")
+        check('a phone page does not scroll sideways', phone['scroll'] <= phone['doc'] + 1, phone)
+        check('the tutor handle is reachable on a phone', phone['tab'])
         b.close()
     if srv: srv.shutdown()
     print('browser tier: ' + ('FAIL' if fails else 'all pass'))
