@@ -1,0 +1,872 @@
+/* ============================================================================
+ * CircuitLens — application shell
+ * Photo intake -> recognition -> schematic + 3D + live simulation + curves
+ * Global: window.CL
+ * ==========================================================================*/
+(function () {
+  const CL = (window.CL = window.CL || {});
+  const $ = (s, r) => (r || document).querySelector(s);
+  const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
+  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (m) =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
+
+  const State = { photoUrl: '',
+    circuit: null,
+    title: '',
+    topic: '',
+    explanation: null,
+    reading: null,        // { currents, nodeV }
+    cam: { yaw: 0.55, pitch: 0.72, dist: 520, focal: 2.2, panX: 0, panY: 0 },
+    spin: true,
+    sim: { running: true, t: 0, mode: 'dc', wave: 'sine', freq: 50, amp: 1, userSetWave: false },
+    anim: 0,
+    key: '',              // optional user-supplied API key
+    history: []
+  };
+
+  /* ------------------------------ boot ---------------------------------- */
+  function boot() {
+    try { State.key = localStorage.getItem('cl_key') || ''; } catch (e) {}
+    renderLibrary();
+    wireEvents();
+    startLoop();
+    const hash = (location.hash || '').replace('#', '');
+    if (hash && CL.library.byId(hash)) loadLibrary(hash);
+    else loadLibrary('divider');
+  }
+
+  /* --------------------------- photo intake ----------------------------- */
+  function wireEvents() {
+    const file = $('#file');
+    const dz = $('#dropzone');
+    dz.addEventListener('click', (e) => {
+      /* When a photo is showing, the preview's own buttons handle clicks. */
+      if (State.photoUrl) return;
+      if (e.target && e.target.closest && e.target.closest('#preview')) return;
+      file.click();
+    });
+    file.addEventListener('change', (e) => {
+      const f = e.target.files && e.target.files[0];
+      if (f) handleFile(f);
+    });
+    ['dragenter', 'dragover'].forEach((ev) =>
+      dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.add('drag'); }));
+    ['dragleave', 'drop'].forEach((ev) =>
+      dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.remove('drag'); }));
+    dz.addEventListener('drop', (e) => {
+      const f = e.dataTransfer.files && e.dataTransfer.files[0];
+      if (f) handleFile(f);
+    });
+    // paste a screenshot
+    document.addEventListener('paste', (e) => {
+      const items = e.clipboardData && e.clipboardData.items;
+      if (!items) return;
+      for (const it of items) {
+        if (it.type && it.type.startsWith('image/')) {
+          const f = it.getAsFile();
+          if (f) handleFile(f);
+        }
+      }
+    });
+    $('#readBtn').addEventListener('click', () => {
+      const t = $('#describe').value.trim();
+      if (t) readFromText(t);
+    });
+    $('#describe').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); $('#readBtn').click(); }
+    });
+    $('#deepBtn').addEventListener('click', () => deepExplain());
+    const keyTest = $('#keyTest');
+    if (keyTest) keyTest.addEventListener('click', async () => {
+      const k = (CL.ai.cleanKey ? CL.ai.cleanKey($('#keyInput').value) : $('#keyInput').value.trim());
+      if (!k) { toast('Paste a key first'); return; }
+      State.key = k;
+      try { localStorage.setItem('cl_key', k); } catch (e) {}
+      const st = $('#status');
+      keyTest.disabled = true;
+      if (st) st.textContent = 'Testing the key with ' + (CL.ai.providerName ? CL.ai.providerName(CL.ai.providerOf(k)) : 'the provider') + '…';
+      try {
+        const r = await CL.ai.test(k);
+        if (st) st.textContent = 'Key works — ' + r.provider + ' answered' + (r.model ? ' (' + r.model + ')' : '') + '.';
+        toast('Key works — ' + r.provider + ' is answering');
+      } catch (e) {
+        if (st) st.textContent = 'Key test failed: ' + ((e && e.message) || e);
+        toast('Key test failed');
+      } finally {
+        keyTest.disabled = false;
+      }
+    });
+
+    $('#keyBtn').addEventListener('click', () => {
+      const k = (CL.ai.cleanKey ? CL.ai.cleanKey($('#keyInput').value) : $('#keyInput').value.trim());
+      const inp = $('#keyInput'); if (inp) inp.value = k;
+      State.key = k;
+      try { localStorage.setItem('cl_key', k); } catch (e) {}
+      if (!k) { toast('Key cleared'); return; }
+      const prov = CL.ai.providerOf(k);
+      if (!prov) {
+        toast('Key saved, but its format is not recognised — use a Gemini key (AIza…)');
+        return;
+      }
+      toast('Saved — ' + CL.ai.providerName(prov) + ' key active on this device');
+      $('#keyrow').hidden = false;
+      if (State.circuit) status('Key active. Upload a photo or describe a circuit.', 'ok');
+    });
+    $$('[data-cam]').forEach((b) => b.addEventListener('click', () => {
+      const a = b.dataset.cam;
+      if (a === 'spin') { State.spin = !State.spin; b.classList.toggle('on', State.spin); return; }
+      if (a === 'reset') {
+        State.cam.yaw = 0.55; State.cam.pitch = 0.72; State.cam.panX = 0; State.cam.panY = 0;
+        const svg = $('#view3d'); const r = svg.getBoundingClientRect();
+        if (sceneCache) CL.three.autofit(sceneCache, State.cam, r.width || 640, r.height || 460);
+        return;
+      }
+      if (a === 'top') { State.cam.yaw = 0; State.cam.pitch = 1.35; return; }
+      if (a === 'front') { State.cam.yaw = 0; State.cam.pitch = 0.05; return; }
+    }));
+    // 3D drag + wheel
+    const svg3 = $('#view3d');
+    let drag = null;
+    svg3.addEventListener('pointerdown', (e) => {
+      drag = { x: e.clientX, y: e.clientY, yaw: State.cam.yaw, pitch: State.cam.pitch };
+      State.spin = false;
+      $('#spinBtn') && $('#spinBtn').classList.remove('on');
+      svg3.setPointerCapture(e.pointerId);
+    });
+    svg3.addEventListener('pointermove', (e) => {
+      if (!drag) return;
+      State.cam.yaw = drag.yaw + (e.clientX - drag.x) * 0.008;
+      State.cam.pitch = Math.max(-1.4, Math.min(1.45, drag.pitch + (e.clientY - drag.y) * 0.006));
+    });
+    ['pointerup', 'pointercancel'].forEach((ev) => svg3.addEventListener(ev, () => { drag = null; }));
+    svg3.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      State.cam.focal = Math.max(0.4, Math.min(9, State.cam.focal * (e.deltaY > 0 ? 0.9 : 1.11)));
+    }, { passive: false });
+    // simulation controls
+    $$('[data-wave]').forEach((b) => b.addEventListener('click', () => {
+      $$('[data-wave]').forEach((x) => x.classList.remove('on'));
+      b.classList.add('on');
+      State.sim.wave = b.dataset.wave;
+      State.sim.mode = b.dataset.wave === 'dc' ? 'dc' : 'ac';
+      State.sim.userSetWave = true;   /* explicit click: change the source shape */
+      applySimSource();
+    }));
+    $('#freq').addEventListener('input', (e) => {
+      State.sim.freq = Math.pow(10, parseFloat(e.target.value));
+      $('#freqOut').textContent = CL.schematic.fmtEng(State.sim.freq, 'Hz');
+      applySimSource();
+    });
+    $('#amp').addEventListener('input', (e) => {
+      State.sim.amp = parseFloat(e.target.value);
+      $('#ampOut').textContent = State.sim.amp.toFixed(2) + '×';
+      applySimSource();
+    });
+    $('#playBtn').addEventListener('click', () => {
+      State.sim.running = !State.sim.running;
+      $('#playBtn').textContent = State.sim.running ? '❚❚ Pause' : '▶ Run';
+    });
+  }
+
+  function handleFile(f) {
+    if (!/^image\//.test(f.type)) { toast('That file is not an image'); return; }
+    if (f.size > 6 * 1024 * 1024) { toast('Image is too large — keep it under 6 MB'); return; }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = reader.result;
+      showPreview(dataUrl);
+      recognise(dataUrl, '');
+    };
+    reader.readAsDataURL(f);
+  }
+
+  /* Preview keeps two ways out: remove the photo, or swap it for another.
+     Both stop a click from bubbling to the dropzone (which opens the picker). */
+  function showPreview(dataUrl) {
+    const el = $('#preview');
+    State.photoUrl = dataUrl;
+    el.innerHTML = `<img src="${dataUrl}" alt="uploaded diagram">
+      <div class="scanline"></div>
+      <div class="pv-bar">
+        <button type="button" class="btn tiny pv-replace" id="pvReplace">Replace</button>
+        <button type="button" class="btn tiny pv-remove" id="pvRemove" aria-label="Remove photo">✕ Remove</button>
+      </div>`;
+    el.classList.add('has');
+    const dzEl = $('#dropzone'); if (dzEl) dzEl.classList.add('has-photo');
+    const rm = $('#pvRemove');
+    if (rm) rm.addEventListener('click', (e) => { e.stopPropagation(); clearPhoto(); });
+    const rp = $('#pvReplace');
+    if (rp) rp.addEventListener('click', (e) => { e.stopPropagation(); $('#file').click(); });
+  }
+
+  /* Put the dropzone back the way it was. */
+  function clearPhoto() {
+    const el = $('#preview');
+    if (el) { el.innerHTML = ''; el.classList.remove('has'); }
+    const dzEl = $('#dropzone'); if (dzEl) dzEl.classList.remove('has-photo');
+    State.photoUrl = '';
+    const f = $('#file'); if (f) f.value = '';
+    status('Photo removed — choose another, or pick a circuit from the library', 'ok');
+    toast('Photo removed');
+  }
+
+  /* --------------------------- recognition ------------------------------ */
+  /* The deployed site has no server, so the browser calls the model directly
+   * with the student's own key. No key -> gentle nudge to the library. */
+  async function recognise(dataUrl, hint) {
+    if (!State.key) {
+      status('Add your Google Gemini key above to read photos', 'warn');
+      toast('“Use my key” → paste a Gemini key → Save');
+      openKeyRow();
+      offlineFallback(hint);
+      return;
+    }
+    status('Reading the diagram with ' + CL.ai.providerName(CL.ai.providerOf(State.key)) + '…');
+    setBusy(true);
+    try {
+      const j = await CL.ai.read(dataUrl, hint, State.key);
+      adoptCircuit(j.circuit, j.title, j.topic, j.explanation, 'read from your photo');
+      status('Recognised: ' + j.title, 'ok');
+      toast('Built ' + j.circuit.components.length + ' parts — scroll down to simulate');
+    } catch (e) {
+      const msg = String(e.message || e);
+      const tried = (e && e.tried) || [];
+      if (/401|403|API key|API_KEY|invalid|PERMISSION_DENIED|SERVICE_DISABLED|not enabled/i.test(msg)) {
+        status('That key was rejected — check it and Save again', 'warn');
+        openKeyRow();
+      } else if (/404|is not found|is not supported|no usable Gemini model/i.test(msg) && tried.length) {
+        status('Could not read the photo: no Gemini model on this key answered (tried ' +
+          tried.slice(0, 4).join(', ') + (tried.length > 4 ? '…' : '') +
+          '). Press Test to see the exact reason.', 'warn');
+        openKeyRow();
+      } else {
+        status('Could not read the photo: ' + msg, 'warn');
+      }
+      offlineFallback(hint);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /* A typed description: library first (instant), then the AI, then ask. */
+  async function readFromText(text) {
+    const hit = CL.library.match(text);
+    if (hit) { loadLibrary(hit.id); status('Matched “' + hit.title + '” from the library', 'ok'); return; }
+    if (!State.key) {
+      status('No library match. Add a Gemini key to build it with AI.', 'warn');
+      openKeyRow();
+      return;
+    }
+    status('Asking ' + CL.ai.providerName(CL.ai.providerOf(State.key)) + ' to build it…');
+    setBusy(true);
+    try {
+      const j = await CL.ai.generate(text, State.key);
+      adoptCircuit(j.circuit, j.title, j.topic, j.explanation, 'built from your description');
+      status('Built: ' + j.title + ' (' + j.circuit.components.length + ' parts)', 'ok');
+    } catch (e) {
+      status('AI could not build that: ' + e.message, 'warn');
+      toast('Pick a circuit from the library below');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function openKeyRow() {
+    const row = $('#keyrow');
+    if (!row) return;
+    row.hidden = false;
+    const inp = $('#keyInput');
+    if (inp) { if (State.key) inp.value = State.key; inp.focus(); }
+  }
+
+  function offlineFallback(hint, why) {
+    const hit = CL.library.match(hint || '');
+    if (hit && !State.circuit) loadLibrary(hit.id);
+  }
+
+  function loadLibrary(id) {
+    const item = CL.library.byId(id);
+    if (!item) return;
+    adoptCircuit(item.circuit, item.title, item.topic, item.explanation, 'from the built-in library');
+    if (State.photoUrl) clearPhoto();
+  }
+
+  /* --------------------------- adopt + render --------------------------- */
+  function adoptCircuit(circuit, title, topic, explanation, source) {
+    if (!circuit || !circuit.components || !circuit.components.length) {
+      toast('That did not produce a usable circuit');
+      return;
+    }
+    State.circuit = circuit;
+    State.title = title || 'Circuit';
+    State.topic = topic || '';
+    State.explanation = explanation || null;
+    State.source = source || '';
+    State.cam = { yaw: 0.55, pitch: 0.72, dist: 520, focal: 2.2, panX: 0, panY: 0 };
+    history.replaceState(null, '', '#' + (CL.library.byId(circuit.id) ? circuit.id : slug(title)));
+
+    drawSchematic();
+    drawReadings();
+    drawCharts();
+    drawExplanation();
+    drawTable();
+    refresh3D(true);
+    $('#result').classList.add('has');
+    drawCorrector();
+    $('#resultTitle').textContent = State.title;
+    $('#resultTopic').textContent = (State.topic ? State.topic + ' · ' : '') + (source || '');
+    document.body.classList.add('has-result');
+  }
+
+  function slug(s) {
+    return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40);
+  }
+
+  function drawSchematic() {
+    const out = CL.schematic.render(State.circuit, {});
+    $('#schematic').innerHTML = out.svg;
+    // clicking a component highlights its row in the table
+    $$('#schematic [data-id]').forEach((g) => {
+      g.style.cursor = 'pointer';
+      g.addEventListener('click', () => {
+        $$('#table tr').forEach((tr) => tr.classList.remove('hi'));
+        const tr = $('#table tr[data-id="' + g.dataset.id + '"]');
+        if (tr) { tr.classList.add('hi'); tr.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); }
+      });
+    });
+  }
+
+  function paintEnergised() {
+    if (!State.reading) return;
+    const cur = State.reading.currents || {};
+    $$('#schematic [data-id]').forEach((g) => {
+      const id = g.dataset.id;
+      const i = Math.abs(cur[id] || 0);
+      const c = (State.circuit.components || []).find((k) => k.id === id);
+      let heat = 0;
+      if (c && (c.type === 'led')) heat = Math.min(i / 0.02, 1);
+      else if (c && c.type === 'bulb') heat = Math.min(i / 0.05, 1);
+      else heat = Math.min(i / 0.05, 1) * 0.55;
+      if (heat > 0.02) {
+        g.style.filter = `drop-shadow(0 0 ${(2 + heat * 12).toFixed(1)}px rgba(255,${Math.round(190 - heat * 110)},80,${(heat * 0.95).toFixed(2)}))`;
+      } else {
+        g.style.filter = '';
+      }
+    });
+  }
+
+  function drawReadings() {
+    const op = CL.solver.op(State.circuit);
+    if (!op || !op.ok) {
+      $('#readings').innerHTML = `<div class="rd warn">The solver could not find an operating point for this diagram. Check that every part forms a closed path back to ground.</div>`;
+      State.reading = null;
+      return;
+    }
+    const live = annotateAc(op);
+    if (!live) { State.reading = op; renderReadingCards(op); return; }
+    // AC/transient circuit: show steady-state peaks, not the t=0 snapshot
+    State.reading = live.op;
+    let html = '';
+    for (const [n, v] of live.nodes) {
+      html += `<div class="rd"><span class="rd-n">${esc(n)}</span>
+        <span class="rd-v">${fmtV(v)}</span><span class="rd-n">peak</span></div>`;
+    }
+    for (const [id, p] of live.powers) {
+      html += `<div class="rd small"><span class="rd-n">P(${esc(id)})</span>
+        <span class="rd-v">${fmtW(p)}</span></div>`;
+    }
+    $('#readings').innerHTML = html;
+    paintEnergised();
+  }
+
+  /* For a driven circuit (sine/square source) the DC operating point sits at
+   * t=0, which is 0 V for a sine — everything reads zero and looks broken.
+   * Run one transient period at steady state and report the peaks instead. */
+  function annotateAc(op) {
+    const comps = State.circuit.components || [];
+    const src = comps.find((c) => (c.type === 'vsource' || c.type === 'isource') &&
+      c.wave && c.wave !== 'dc');
+    if (!src) return null;
+    const f = Math.abs(src.freq || 50) || 50;
+    const period = 1 / f;
+    let tr;
+    try { tr = CL.solver.tran(State.circuit, period * 4, period / 900); } catch (e) { return null; }
+    if (!tr || !tr.ok || !tr.t || tr.t.length < 10) return null;
+    const n = tr.t.length, from = Math.floor(n * 0.75);   // last quarter = settled
+    const nodes = [];
+    for (const nm of (tr.nodes || [])) {
+      const a = tr.traces[nm];
+      if (!a) continue;
+      let mx = -Infinity, mn = Infinity;
+      for (let i = from; i < n; i++) { if (a[i] > mx) mx = a[i]; if (a[i] < mn) mn = a[i]; }
+      if (!isFinite(mx)) continue;
+      nodes.push([nm, Math.max(Math.abs(mx), Math.abs(mn))]);
+    }
+    nodes.sort((x, y) => y[1] - x[1]);
+    const powers = [];
+    for (const id in (tr.cur || {})) {
+      const a = tr.cur[id];
+      if (!a || /:rs$/.test(id)) continue;
+      let mx = 0;
+      for (let i = from; i < n; i++) { const v = Math.abs(a[i]); if (v > mx) mx = v; }
+      const comp = comps.find((c) => c.id === id.replace(/:.*$/, ''));
+      if (!comp || comp.type === 'vsource' || comp.type === 'isource') continue;
+      const ref = comp.value !== undefined ? Math.abs(comp.value) : (comp.vbr ? Math.abs(comp.vbr) : 1);
+      powers.push([id, mx * mx * (comp.type === 'resistor' || comp.type === 'pot' ? ref : 0.7 * ref)]);
+    }
+    powers.sort((x, y) => y[1] - x[1]);
+    return { op: op, nodes: nodes.slice(0, 4), powers: powers.slice(0, 2) };
+  }
+
+  function renderReadingCards(op) {
+    const entries = Object.entries(op.nodeV)
+      .filter(([n]) => !/^(gnd|0)$/i.test(n))
+      .sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]))
+      .slice(0, 4);
+    let html = '';
+    for (const [n, v] of entries) {
+      html += `<div class="rd"><span class="rd-n">${esc(n)}</span>
+        <span class="rd-v">${fmtV(v)}</span></div>`;
+    }
+    const powers = Object.entries(op.power || {}).sort((a, b) => b[1] - a[1]).slice(0, 2);
+    for (const [id, p] of powers) {
+      const comp = (State.circuit.components || []).find((c) => c.id === id);
+      if (!comp || comp.type === 'vsource') continue;
+      html += `<div class="rd small"><span class="rd-n">P(${esc(id)})</span>
+        <span class="rd-v">${fmtW(p)}</span></div>`;
+    }
+    $('#readings').innerHTML = html;
+    paintEnergised();
+  }
+
+  function drawCharts() {
+    const host = $('#charts');
+    host.innerHTML = '';
+    const plan = CL.analyses.plan(State.circuit);
+    let n = 0;
+    for (const p of plan) {
+      let r = null;
+      try { r = p.fn(State.circuit); } catch (e) { r = null; }
+      if (!r || !r.series || !r.series.length) continue;
+      n++;
+      const fig = document.createElement('figure');
+      fig.className = 'card chart';
+      const svg = CL.plot.plot(r.series, {
+        xLabel: r.xLabel, yLabel: r.yLabel, title: '',
+        logX: r.logX, logY: r.logY, annotate: r.annotate
+      });
+      fig.innerHTML = `
+        <div class="chart-head">
+          <h3>${esc(r.title)}</h3>
+          <button class="btn tiny" data-dl="${esc(p.id)}" title="Download this graph as PNG">PNG</button>
+        </div>
+        <div class="chart-body">${svg}</div>
+        <figcaption>${esc(r.note || '')}</figcaption>`;
+      host.appendChild(fig);
+      const dl = fig.querySelector('[data-dl]');
+      dl.addEventListener('click', () => downloadSvgAsPng(fig.querySelector('svg'), slug(r.title) + '.png', '#0b1119'));
+    }
+    if (!n) host.innerHTML = `<div class="empty">No characteristic curve applies to this particular diagram.</div>`;
+  }
+
+  function drawExplanation() {
+    const e = State.explanation;
+    const host = $('#explain');
+    if (!e) {
+      host.innerHTML = `<div class="empty">Use the <b>Explain deeper</b> button to generate a step-by-step walkthrough.</div>`;
+      return;
+    }
+    let html = '';
+    if (e.working && e.working.length) {
+      html += `<ol class="steps">${e.working.map((s) => `<li>${esc(s)}</li>`).join('')}</ol>`;
+    }
+    if (e.analogy) html += `<div class="analogy"><b>Think of it like this:</b> ${esc(e.analogy)}</div>`;
+    if (e.keyPoints && e.keyPoints.length) {
+      html += `<h4>Remember</h4><ul class="kp">${e.keyPoints.map((s) => `<li>${esc(s)}</li>`).join('')}</ul>`;
+    }
+    if (e.equations && e.equations.length) {
+      html += `<h4>Key formulas</h4><div class="eqs">${e.equations.map((s) => `<code>${esc(s)}</code>`).join('')}</div>`;
+    }
+    if (e.examTip) html += `<div class="tip"><b>Exam tip:</b> ${esc(e.examTip)}</div>`;
+    host.innerHTML = html;
+    const srcEl = $('#explainSrc');
+    if (srcEl) srcEl.textContent = State.source ? State.source : 'step by step';
+  }
+
+  function drawTable() {
+    const comps = State.circuit.components || [];
+    const cur = (State.reading && State.reading.currents) || {};
+    const pw = (State.reading && State.reading.power) || {};
+    let html = `<thead><tr><th>Ref</th><th>Part</th><th>Value</th><th>Current</th><th>Power</th></tr></thead><tbody>`;
+    for (const c of comps) {
+      const i = cur[c.id];
+      html += `<tr data-id="${esc(c.id)}">
+        <td class="mono">${esc(c.id)}</td>
+        <td>${esc(kindName(c.type))}</td>
+        <td class="mono">${esc(CL.schematic.valueLabel(c) || '—')}</td>
+        <td class="mono">${i === undefined ? '—' : fmtI(i)}</td>
+        <td class="mono">${pw[c.id] === undefined ? '—' : fmtW(pw[c.id])}</td>
+      </tr>`;
+    }
+    html += '</tbody>';
+    $('#table').innerHTML = html;
+  }
+
+  function kindName(t) {
+    return ({
+      resistor: 'Resistor', capacitor: 'Capacitor', inductor: 'Inductor',
+      diode: 'Diode', led: 'LED', zener: 'Zener diode', bjt: 'Transistor',
+      opamp: 'Op-amp', vsource: 'Voltage source', isource: 'Current source',
+      switch: 'Switch', bulb: 'Lamp', pot: 'Potentiometer'
+    })[t] || t;
+  }
+
+  /* -------------------------- live simulation --------------------------- */
+  let sceneCache = null;
+  function refresh3D(rebuild) {
+    const svg = $('#view3d');
+    if (!svg || !State.circuit) return;
+    const layout = CL.schematic.chooseLayout(State.circuit, {});   /* same board as the schematic */
+    sceneCache = CL.three.buildScene(State.circuit, layout, State.reading);
+    /* Tell the student the truth about what they are looking at: if the netlist
+       does not balance, the animation would be fiction, so we say so. */
+    const legend = $('#flowLegend'), info = $('#flowInfo');
+    if (legend) {
+      legend.hidden = !(sceneCache && sceneCache.flows && sceneCache.flows.length);
+      if (info && sceneCache) {
+        const bad = (sceneCache.kclResidual || 0) > 1e-6;
+        info.textContent = bad
+          ? 'this netlist does not balance — currents shown per part only'
+          : 'currents solved from your values · arrow side is −, tip is +';
+        info.className = 'fl-info' + (bad ? ' fl-warn' : '');
+        if (!bad && CL.flow && CL.flow.story && window.__clShowStory !== false) {
+          const cur = (State.reading && State.reading.currents) || {};
+          const rows = CL.flow.story(State.circuit, cur, sceneCache.ground || 'gnd');
+          if (rows.length) info.textContent = rows.join(' ');
+        }
+      }
+    }
+    const r = svg.getBoundingClientRect();
+    CL.three.autofit(sceneCache, State.cam, r.width || 640, r.height || 460);
+    svg.setAttribute('viewBox', '0 0 640 460');
+  }
+
+  function applySimSource() {
+    if (!State.circuit) return;
+    const src = (State.circuit.components || []).find((c) => c.type === 'vsource');
+    if (!src) return;
+    /* A source copied straight off a textbook page ("5 V", cells, a battery
+       symbol) is DC. It must never be silently turned into a 50 Hz sine just
+       because the simulator happens to be in AC mode — students then see a
+       waveform and currents the book never mentioned. Only a source that is
+       already AC, or one the student explicitly switches, changes shape. */
+    const base = Math.abs(src.value !== undefined ? src.value : src.amp) || 5;
+    const alreadyAc = src.wave && src.wave !== 'dc';
+    if (State.sim.mode === 'ac' && (alreadyAc || State.sim.userSetWave)) {
+      src.wave = State.sim.wave || 'sine';
+      src.freq = src.freq || State.sim.freq || 50;
+      src.amp = base;
+      src.offset = 0;
+    } else {
+      src.wave = 'dc';
+      src.value = base;
+      src.offset = src.offset || 0;
+    }
+    if (State.reading && State.reading.sources) {
+      const r = State.reading.sources.find((x) => x.id === src.id);
+      src._isAc = !!(r && r.wave && r.wave !== 'dc');
+    }
+    const op = CL.solver.op(State.circuit);
+    if (op && op.ok) { State.reading = op; }
+    drawReadings();
+    drawTable();
+    sceneCache = null;
+  }
+
+  function startLoop() {
+    const svg = $('#view3d');
+    let last = performance.now();
+    function frame(now) {
+      const dt = Math.min(now - last, 60);
+      last = now;
+      if (State.spin) State.cam.yaw += dt * 0.00022;
+      if (svg && sceneCache) {
+        // animated current: recompute readings on a slow cadence when running
+        if (State.sim.running) {
+          State.sim.t += dt / 1000;
+        }
+        const rr = svg.getBoundingClientRect();
+        CL.three.render(svg, sceneCache, State.cam, rr.width || 640, rr.height || 460, now);
+        drawWave(now);
+      }
+      requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
+  }
+
+  /* Live waveform strip: the real transient from the solver, scrolling.
+     This is the actual node waveform, not a drawn sine. */
+  let waveCache = { key: '', t: null, traces: null, node: '' };
+
+  function buildWave() {
+    if (!State.circuit) return null;
+    const src = (State.circuit.components || []).find((c) => c.type === 'vsource');
+    if (!src) return null;
+    const f = Math.max(num(State.sim.freq, src.freq || 50), 0.1);
+    const key = State.title + '|' + f + '|' + (State.sim.wave || '') + '|' + (src.amp || src.value);
+    if (waveCache.key === key) return waveCache;
+
+    const c2 = JSON.parse(JSON.stringify(State.circuit));
+    const s2 = c2.components.find((c) => c.id === src.id);
+    const amp = Math.abs(src.amp || src.value || 5);
+    if (State.sim.mode === 'ac') {
+      s2.wave = State.sim.wave === 'square' ? 'square' : 'sine';
+      s2.amp = amp; s2.freq = f;
+    } else {
+      s2.wave = 'pulse'; s2.amp = amp; s2.freq = f; s2.duty = 0.5;
+    }
+    const T = Math.min(2 / f, 0.5);
+    const step = Math.min(T / 320, 2e-4);
+    const out = CL.analyses.pickOutputNode(c2);
+    let tr = null;
+    try { tr = CL.solver.tran(c2, T, step); } catch (e) { tr = null; }
+    waveCache = {
+      key, t: tr && tr.ok ? tr.t : null, traces: tr && tr.ok ? tr.traces : null,
+      node: out, inputNode: src.from
+    };
+    return waveCache;
+  }
+  function num(v, d) { const x = parseFloat(v); return isFinite(x) ? x : d; }
+
+  function drawWave(now) {
+    const el = $('#waveform');
+    if (!el || !State.circuit) return;
+    const w = buildWave();
+    if (!w || !w.traces) { el.innerHTML = ''; return; }
+    const W = 420, Hh = 56, n = w.t.length;
+    const inTr = w.traces[w.inputNode];
+    const outTr = w.node ? w.traces[w.node] : null;
+    let lo = 0, hi = 0;
+    for (const tr of [inTr, outTr]) {
+      if (!tr) continue;
+      for (const v of tr) { if (v < lo) lo = v; if (v > hi) hi = v; }
+    }
+    if (hi - lo < 1e-6) { hi = lo + 1; }
+    const yOf = (v) => Hh - 6 - ((v - lo) / (hi - lo)) * (Hh - 12);
+    const path = (tr) => {
+      let d = '';
+      for (let i = 0; i < n; i++) d += (i ? 'L' : 'M') + (i / (n - 1) * W).toFixed(1) + ' ' + yOf(tr[i]).toFixed(1) + ' ';
+      return d;
+    };
+    // scroll a playhead across the captured waveform
+    const phase = State.sim.running ? ((now / 3200) % 1) : 0;
+    const hx = phase * W;
+    el.innerHTML = `<svg viewBox="0 0 ${W} ${Hh}" width="100%">
+      <line x1="0" y1="${yOf(0).toFixed(1)}" x2="${W}" y2="${yOf(0).toFixed(1)}" stroke="rgba(255,255,255,.10)"/>
+      ${inTr ? `<path d="${path(inTr)}" fill="none" stroke="#4cc9f0" stroke-width="1.5" opacity=".8"/>` : ''}
+      ${outTr ? `<path d="${path(outTr)}" fill="none" stroke="#ffd166" stroke-width="1.9"/>` : ''}
+      <line x1="${hx.toFixed(1)}" y1="0" x2="${hx.toFixed(1)}" y2="${Hh}" stroke="rgba(255,255,255,.20)"/>
+    </svg>
+    <div class="wave-legend">
+      ${inTr ? '<span class="k in"></span>input' : ''}
+      ${outTr ? `<span class="k out"></span>output at ${esc(w.node)}` : ''}
+      <span style="margin-left:auto">${esc(CL.schematic.fmtEng(1 / Math.max(num(State.sim.freq, 50), .1), 's'))} period</span>
+    </div>`;
+  }
+
+  /* Let the student fix what the photo got wrong. A textbook diagram is
+     genuinely ambiguous — a wrong part number or a missing connection is
+     normal, and being able to correct it beats re-photographing the page. */
+  function drawCorrector() {
+    const host = $('#corrector');
+    if (!host) return;
+    const comps = State.circuit.components || [];
+    const rows = comps.map((c, i) => {
+      const isV = c.type === 'vsource' || c.type === 'isource';
+      const val = isV ? (c.value !== undefined ? c.value : c.amp) : c.value;
+      const showValue = ['resistor', 'capacitor', 'inductor', 'vsource', 'isource', 'pot'].includes(c.type);
+      const showVbr = c.type === 'zener';
+      return `<tr data-i="${i}">
+        <td class="mono">${esc(c.id)}</td>
+        <td>${esc(kindName(c.type))}</td>
+        <td>${showValue ? `<input type="text" class="cv" value="${val !== undefined ? val : ''}" data-id="${esc(c.id)}">` : ''}
+            ${showVbr ? `<input type="text" class="cv" value="${c.vbr !== undefined ? c.vbr : 5.1}" data-id="${esc(c.id)}">` : ''}</td>
+        <td class="mono small">${esc(c.from && c.to ? c.from + '→' + c.to : Object.entries(c.pins || {}).map(([k, v]) => k + ':' + v).join(' '))}</td>
+      </tr>`;
+    }).join('');
+    host.innerHTML = `
+      <div class="corr-head">
+        <b>Not what your book shows?</b>
+        <span class="sub">Fix a value and press Apply — everything re-simulates.</span>
+      </div>
+      <div class="tbl-wrap"><table class="corr">
+        <thead><tr><th>Ref</th><th>Part</th><th>Value</th><th>Connections</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table></div>
+      <div class="corr-foot"><button class="btn tiny primary" id="applyFix">Apply changes</button>
+      <span class="sub">values accept 4k7, 10uF, 2.2k, 1meg</span></div>`;
+    const btn = host.querySelector('#applyFix');
+    btn.addEventListener('click', () => {
+      host.querySelectorAll('input.cv').forEach((inp) => {
+        const c = (State.circuit.components || []).find((k) => k.id === inp.dataset.id);
+        if (!c) return;
+        if (!String(inp.value).trim()) return;
+        const v = parseValue(inp.value);
+        if (c.type === 'zener') c.vbr = v;
+        else if (c.type === 'vsource' || c.type === 'isource') { c.value = v; c.amp = v; }
+        else c.value = v;
+      });
+      // full refresh with the corrected values
+      sceneCache = null;
+      drawSchematic();
+      drawReadings();
+      drawCharts();
+      drawTable();
+      waveCache.key = '';
+      refresh3D(true);
+      toast('Re-simulated with your values');
+    });
+  }
+
+  /* Engineering-notation parser. "4k7" -> 4700, "10k" -> 10000, "10uF" -> 1e-5.
+     Note "10k" means ten kilo, while "4k7" means four-point-seven kilo. */
+  const MULT = { meg: 1e6, k: 1e3, m: 1e-3, u: 1e-6, n: 1e-9, p: 1e-12, g: 1e9 };
+
+  function parseValue(txt) {
+    let s = String(txt == null ? '' : txt).trim().toLowerCase();
+    s = s.replace(/[\u03A9\u2126]/g, '').replace(/\s+/g, '');
+    if (!s) return 0;
+    // trailing unit letters: 10uF, 5V, 2.2kohm
+    s = s.replace(/(ohms?|hz|volts?|amps?)$/, '').replace(/[vafh]$/, '');
+    // 4k7 / 2u2 / 1m5  -> split around the multiplier
+    let m = s.match(/^(\d+)(meg|k|m|u|n|p)(\d+)$/);
+    if (m) return parseFloat(m[1] + '.' + m[3]) * MULT[m[2]];
+    // 10k / 2.2meg / 4700
+    m = s.match(/^(\d+(?:\.\d+)?(?:e[+-]?\d+)?)(meg|k|m|u|n|p|g)?$/);
+    if (m) return parseFloat(m[1]) * (m[2] ? MULT[m[2]] : 1);
+    // anything else: take the leading number
+    const f = parseFloat(s);
+    return isFinite(f) ? f : 0;
+  }
+
+  /* Ask the AI for a deeper, circuit-specific walkthrough. */
+  async function deepExplain() {
+    if (!State.circuit) return;
+    if (!State.key) {
+      toast('“Use my key” → paste a Gemini key → Save');
+      openKeyRow();
+      return;
+    }
+    const btn = $('#deepBtn');
+    const was = btn.textContent;
+    btn.textContent = 'Thinking…';
+    btn.disabled = true;
+    try {
+      const j = await CL.ai.explain({
+        title: State.title,
+        topic: State.topic,
+        circuit: State.circuit,
+        operatingPoint: State.reading ? { nodeV: State.reading.nodeV, currents: State.reading.currents } : null
+      }, State.key);
+      State.explanation = j.explanation;
+      drawExplanation();
+      $('#explainSrc').textContent = 'from the AI · ' + (j.provider || '');
+      toast('Explanation updated');
+    } catch (e) {
+      toast('AI explanation unavailable — ' + e.message);
+    } finally {
+      btn.textContent = was;
+      btn.disabled = false;
+    }
+  }
+
+  /* ------------------------------ helpers ------------------------------- */
+  function fmtV(v) {
+    const a = Math.abs(v);
+    if (a >= 100) return v.toFixed(0) + ' V';
+    if (a >= 10) return v.toFixed(1) + ' V';
+    if (a >= 1) return v.toFixed(2) + ' V';
+    if (a >= 1e-3) return (v * 1e3).toFixed(1) + ' mV';
+    return (v * 1e6).toFixed(0) + ' µV';
+  }
+  function fmtI(i) {
+    const a = Math.abs(i);
+    if (a >= 1) return i.toFixed(2) + ' A';
+    if (a >= 1e-3) return (i * 1e3).toFixed(a * 1e3 >= 10 ? 1 : 2) + ' mA';
+    if (a >= 1e-6) return (i * 1e6).toFixed(a * 1e6 >= 10 ? 0 : 1) + ' µA';
+    return (i * 1e9).toFixed(0) + ' nA';
+  }
+  function fmtW(p) {
+    if (p >= 1) return p.toFixed(2) + ' W';
+    if (p >= 1e-3) return (p * 1e3).toFixed(1) + ' mW';
+    return (p * 1e6).toFixed(0) + ' µW';
+  }
+  function status(msg, kind) {
+    const el = $('#status');
+    if (!el) return;
+    el.textContent = msg;
+    el.className = 'status ' + (kind || '');
+  }
+  function setBusy(b) { document.body.classList.toggle('busy', !!b); }
+  function toast(msg) {
+    const el = $('#toast');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(el._t);
+    el._t = setTimeout(() => el.classList.remove('show'), 3800);
+  }
+
+  function downloadSvgAsPng(svgEl, filename, bg) {
+    const vb = svgEl.viewBox.baseVal;
+    const W = Math.max(vb.width || 560, 300), H = Math.max(vb.height || 340, 200);
+    const scale = Math.min(3, 2000 / Math.max(W, H));
+    const clone = svgEl.cloneNode(true);
+    clone.setAttribute('width', W);
+    clone.setAttribute('height', H);
+    const xml = new XMLSerializer().serializeToString(clone);
+    const img = new Image();
+    const svg64 = 'data:image/svg+xml;base64,' + btoa(unescape(encodeURIComponent(xml)));
+    img.onload = () => {
+      const cv = document.createElement('canvas');
+      cv.width = Math.round(W * scale); cv.height = Math.round(H * scale);
+      const ctx = cv.getContext('2d');
+      ctx.fillStyle = bg || '#0b1119';
+      ctx.fillRect(0, 0, cv.width, cv.height);
+      ctx.drawImage(img, 0, 0, cv.width, cv.height);
+      cv.toBlob((blob) => {
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = filename;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+      });
+    };
+    img.onerror = () => toast('Could not export this graph');
+    img.src = svg64;
+  }
+  /* Exposed for tests and for the "paste a netlist" path: adopt a circuit the
+     same way a photo or the library would. */
+  function adoptForTest(spec) {
+    if (!spec) return 'no spec';
+    adoptCircuit(spec.circuit || spec, spec.title || 'Test circuit', spec.topic || '', spec.explanation || null, 'test');
+    return 'ok';
+  }
+
+  CL.ui = { boot, downloadSvgAsPng, State, adopt: adoptForTest };
+  window.__adopt = (c,t,tp,e) => adoptCircuit(c,t,tp,e,'recognised from your photo');
+
+  /* library rail */
+  function renderLibrary() {
+    const host = $('#library');
+    if (!host) return;
+    host.innerHTML = CL.library.all().map((c) => `
+      <button class="lib" data-lib="${esc(c.id)}">
+        <span class="lib-t">${esc(c.title)}</span>
+        <span class="lib-s">${esc(c.topic)}</span>
+      </button>`).join('');
+    $$('[data-lib]', host).forEach((b) =>
+      b.addEventListener('click', () => loadLibrary(b.dataset.lib)));
+  }
+
+  window.addEventListener('DOMContentLoaded', boot);
+})();
