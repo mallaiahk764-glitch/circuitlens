@@ -306,3 +306,45 @@ one of them draws no current, if a flow is a bare stub between two pins,
 or if any point of a flow lies off the board. It also checks the
 inverting amplifier's gain, virtual ground and current, and that the two
 are consistent — the checks that found the op-amp bug.
+
+
+## A connection a student cannot trace is not a connection
+
+The report was "traces are cut off and merge at different places". Both halves
+of that sentence turned out to be real, and they had different causes.
+
+**Merging** came from drawing each net as one horizontal bus in a spare "gap"
+row. That is only correct for row-aligned schematics. The bridge rectifier's
+`s1` pins sit at x = -182, -109 and -36, so the bus swept most of the board and
+ran through other nets' territory. A net is a star, not a bus: every pin runs to
+that net's single node, and the node gets a junction pad. That change alone took
+the crossing count to zero on seven of the nine library circuits.
+
+**Cutting off** was two bugs. First, `leadA`/`leadB` are `{x, y}` objects, not
+arrays; indexing them as `[0]`/`[2]` produced NaN, and `Math.hypot(NaN) < 0.4`
+is false, so every trace was built and then projected to nothing — the whole
+copper layer vanished silently. `seg()` now refuses a non-finite point out loud.
+Second, an L-bend on every lead looks tidy on a ladder and is wrong on anything
+with a diamond in it: the bridge's `D3` body and its `s1` node put the bend
+along the bottom edge and up the left edge, which read as two extra rails.
+
+**The fix that finally held** is to choose each lead's shape rather than fixing
+one shape for all of them. Straight, horizontal-first, and vertical-first are
+each scored against the runs already placed, counting crossings on *other* nets
+only, and the cheapest wins with straight breaking ties. On the bridge this
+flips exactly one lead — `D3 -> s1` — and the last crossing disappears:
+
+    before: run#1 (-182, 38.5)->(0, -38.5)  X  run#5 (-36, 65)->(-218, -38.5)
+    after:  17 runs, 0 crossings
+
+Two dead ends are worth recording so they are not tried again. Moving each net's
+node to the centroid of its pins *increased* bridge crossings 1 -> 3, because a
+junction in the middle of the components drags leads through bodies instead of
+around them. Detouring individual runs around component bodies produced three
+real crossings, trading a wire hidden under a body (readable — the body visibly
+straddles its own two pads) for two nets merging (not readable at all).
+
+Crossings are now a permanent browser check, measured on the runs that were
+actually drawn rather than on a recomputation of what should have been drawn:
+the first version of that test reported zero while the board had seven, because
+it re-derived the paths instead of reading `scene.runs`.
