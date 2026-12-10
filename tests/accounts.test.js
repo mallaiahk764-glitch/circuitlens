@@ -249,6 +249,136 @@ function rawStorage(CLx) {
   return out;
 }
 
+/* ------------------------------------------------- ai reply parsing tier */
+/* The user saw "AI could not build that: the model did not return a circuit".
+ * That message meant extractJson() had returned null, and the old version did
+ * so for three normal model behaviours: a reply cut off by the output budget,
+ * two objects in one reply, and prose with braces in it. Each case here is a
+ * real shape a model produced; every one must now yield a usable netlist. */
+function parserTier(A) {
+  const X = A.ai.extractJson;
+
+  const plain = X('{"title":"Divider","components":[{"id":"V1","type":"vsource","from":"a","to":"gnd","value":5}]}');
+  check('a clean reply parses', plain && plain.title === 'Divider');
+
+  const fenced = X('```json\n{"title":"X","components":[{"id":"R1"},{"id":"R2"}]}\n```');
+  check('a fenced reply parses', fenced && fenced.components.length === 2);
+
+  const prose = X('Sure! Here is the circuit:\n{"title":"X","components":[{"id":"R1"}]}\nHope it helps.');
+  check('a reply wrapped in prose parses', prose && prose.title === 'X');
+
+  /* The failure that produced the user's message. */
+  const cut = X('{"title":"X","components":[{"id":"V1","type":"vsource","from":"a","to":"gnd","value":5}],' +
+    '"notes":"a long note that got cut off by the token limit');
+  check('a reply cut off inside a note still yields the netlist',
+    cut && cut.components && cut.components.length === 1);
+
+  /* A part whose own fields were cut ("R1" with no type, no nodes) cannot be
+     simulated, so sanitise() drops it. What matters is that the complete part
+     survives and the document is still a document. */
+  const cutMid = X('{"title":"X","components":[{"id":"V1"},{"id":"R1","type":"res');
+  check('a reply cut off mid-component keeps the complete parts',
+    cutMid && cutMid.components && cutMid.components.length >= 1,
+    cutMid && JSON.stringify(cutMid.components));
+  check('and the cut part is not left half-formed',
+    cutMid && cutMid.components.every((c) => c.id), cutMid && JSON.stringify(cutMid.components));
+
+  /* The repair must never invent or drop structure: the outer object must stay
+     the outer object. An earlier version returned the inner component alone,
+     which would have silently become a one-part circuit. */
+  check('a repaired reply keeps its title and components wrapper',
+    cut && cut.title === 'X' && Array.isArray(cut.components));
+
+  const two = X('{"thought":"this looks like a rectifier"}\n{"title":"Real","components":[{"id":"D1"}]}');
+  check('two objects in one reply: the one carrying a netlist wins',
+    two && two.title === 'Real');
+
+  const braces = X('Use {curly} braces like this: {"title":"X","components":[{"id":"C1"}]}');
+  check('braces in the prose do not confuse the scan', braces && braces.title === 'X');
+
+  const refusal = X('I am sorry, I cannot read this image.');
+  check('a refusal returns null (so it can be reported as unusable)', refusal === null);
+
+  check('an empty reply returns null', X('') === null);
+  check('whitespace alone returns null', X('   \n  ') === null);
+
+  const err = X('{"error":"not a circuit"}');
+  check('an explicit "not a circuit" is passed through', err && err.error === 'not a circuit');
+
+  /* The error the student is shown must be actionable. */
+  const e1 = A.ai.unusable({ text: '', provider: 'gemini', model: 'm' }, 'photo');
+  check('an empty reply produces a message with a next step',
+    /try|check|describe/i.test(e1.message) && !/did not return/i.test(e1.message), e1.message);
+  const e2 = A.ai.unusable({ text: 'some prose', provider: 'gemini' }, 'description');
+  check('prose produces a different, also actionable message',
+    e2.message !== e1.message && /try|crop|type/i.test(e2.message), e2.message);
+}
+
+/* --------------------------------------- model reply handling, end to end */
+/* Drives the real ai.js against a stubbed fetch producing the exact shapes
+ * Gemini returned when the user saw "the model did not return a circuit". */
+async function modelTier() {
+  const fs2 = require('fs');
+  function loadWithReply(text, finishReason) {
+    const ctx = { window: {}, console, setTimeout, clearTimeout, TextEncoder,
+      fetch: () => Promise.resolve({
+        ok: true, status: 200,
+        text: () => Promise.resolve(JSON.stringify({
+          candidates: [{ content: { parts: text === null ? [] : [{ text: text }] },
+                         finishReason: finishReason || 'STOP' }]
+        }))
+      }) };
+    ctx.window = ctx;
+    vm.createContext(ctx);
+    vm.runInContext(fs2.readFileSync(path.join(SRC, 'ai.js'), 'utf8'), ctx, { filename: 'ai.js' });
+    return ctx.CL.ai;
+  }
+
+  const GOOD = JSON.stringify({
+    title: 'Half-wave rectifier',
+    components: [
+      { id: 'V1', type: 'vsource', from: 'ac_in', to: 'gnd', wave: 'sine', amp: 12, freq: 50 },
+      { id: 'D1', type: 'diode', from: 'ac_in', to: 'vout' },
+      { id: 'RL', type: 'resistor', from: 'vout', to: 'gnd', value: 1000 }]
+  });
+  const KEY = 'AIzaTESTKEY000000000000000000000000000';
+
+  const ok = await loadWithReply(GOOD).generate('half wave rectifier', KEY);
+  check('a normal model reply builds a circuit', ok.circuit.components.length === 3);
+
+  /* The reported failure: output budget exhausted, empty candidate. */
+  let code = '';
+  try { await loadWithReply(null, 'MAX_TOKENS').generate('op amp', KEY); }
+  catch (e) { code = e.code; }
+  check('MAX_TOKENS surfaces as MAX_TOKENS, not a generic message', code === 'MAX_TOKENS', code);
+
+  /* A reply cut short but still parseable is rescued: the complete parts are
+     kept and the incomplete trailing one is dropped by sanitise(), because a
+     resistor with no nodes cannot be simulated. Two parts, not a failure. */
+  let rescued = null;
+  try { rescued = await loadWithReply(GOOD.slice(0, GOOD.length - 40)).generate('half wave', KEY); }
+  catch (e) { rescued = null; }
+  check('a truncated but repairable reply still builds', !!rescued);
+  check('and keeps every complete part', rescued && rescued.circuit.components.length === 2,
+    rescued && rescued.circuit.components.length);
+  check('while dropping the part that was cut in half',
+    rescued && rescued.circuit.components.every((c) => c.from && c.to));
+
+  /* A refusal is a NO_CIRCUIT with advice, not a crash. */
+  let msg = '', c2 = '';
+  try { await loadWithReply('I cannot determine the circuit from this image.').generate('x', KEY); }
+  catch (e) { msg = e.message; c2 = e.code; }
+  check('a refusal reports NO_CIRCUIT', c2 === 'NO_CIRCUIT', c2);
+  check('and the message says what to do', /try|describe|crop/i.test(msg), msg);
+
+  /* A safety block stops the retry loop instead of trying every model. */
+  let c3 = '', tried = 0;
+  try { await loadWithReply(null, 'SAFETY').read('data:image/png;base64,AAAA', '', KEY); }
+  catch (e) { c3 = e.code; tried = (e.tried || []).length; }
+  check('a safety-blocked photo reports SAFETY', c3 === 'SAFETY', c3);
+  check('and does not retry the whole model list', tried <= 1, tried);
+}
+
 /* ------------------------------------------------------------ speed tier */
 /* Freeze the curve data the current solver produces, then assert that every
    library chart still matches it to 1e-9 relative. If a later change to
@@ -305,6 +435,8 @@ if (bridge) {
 
 (async function () {
   await accountTier();
+  parserTier(loadCL());
+  await modelTier();
   console.log(fails ? '\n' + fails + ' FAILED' : '\nall pass');
   process.exit(fails ? 1 : 0);
 })();
