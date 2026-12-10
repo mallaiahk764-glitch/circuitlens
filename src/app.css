@@ -428,3 +428,37 @@ td.small { font-size: 11.5px; color: var(--ink-3); }
 }
 .guest-ribbon[hidden] { display: none; }
 .guest-ribbon .spacer { flex: 1; }
+
+/* ---------------------------- auth form ---------------------------- */
+.sheet .tabs { display: flex; gap: 6px; background: #0a1017; border: 1px solid var(--line);
+  border-radius: 11px; padding: 4px; margin-bottom: 16px; }
+.sheet .tab { flex: 1; background: none; border: 0; border-radius: 8px; padding: 8px 10px;
+  color: var(--ink-3); font: inherit; font-size: 13px; cursor: pointer; }
+.sheet .tab.on { background: #16232e; color: var(--ink); font-weight: 600; }
+.sheet .fld { display: block; margin-bottom: 11px; }
+.sheet .fld span { display: block; font-size: 11.5px; color: var(--ink-3); margin-bottom: 5px;
+  letter-spacing: .3px; }
+.sheet .fld input { width: 100%; background: #0a1017; border: 1px solid var(--line);
+  border-radius: 9px; padding: 10px 11px; color: var(--ink); font: inherit; font-size: 13.5px; }
+.sheet .fld input:focus { outline: none; border-color: var(--cyan-dim);
+  box-shadow: 0 0 0 3px rgba(76,201,240,.12); }
+.sheet .fld[hidden] { display: none; }
+.sheet .submit { width: 100%; margin-top: 4px; padding: 11px 14px; border-radius: 11px;
+  border: 1px solid #2b9dc4; cursor: pointer; font: inherit; font-size: 14px; font-weight: 600;
+  color: #041318; background: linear-gradient(180deg, #7ee0ff, #3ab4d8); }
+.sheet .submit:hover { background: linear-gradient(180deg, #93e8ff, #45c2e6); }
+.sheet .submit[disabled] { opacity: .6; cursor: default; }
+.sheet .or span { white-space: nowrap; }
+.sheet .err:not(:empty) { padding: 8px 10px; border-radius: 8px;
+  background: rgba(255,107,107,.1); border: 1px solid rgba(255,107,107,.3); }
+.acct-menu button.muted { color: var(--ink-3); }
+.badge.admin { background: rgba(255,209,102,.16); color: var(--amber); }
+
+.dash .adminbox h3 { margin-bottom: 8px; }
+.acct-list { margin: 10px 0 8px; display: flex; flex-direction: column; gap: 6px; }
+.acct-row { display: flex; align-items: center; gap: 10px; font-size: 12.5px;
+  background: rgba(255,255,255,.03); border: 1px solid var(--line-soft);
+  border-radius: 8px; padding: 7px 10px; }
+.acct-row .acct-who { flex: 1; color: var(--ink-2); }
+.acct-who.muted { color: var(--ink-3); }
+.admin-fine { font-size: 11.5px !important; color: var(--ink-3) !important; margin-top: 6px !important; }
