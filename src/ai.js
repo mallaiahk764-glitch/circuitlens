@@ -110,17 +110,119 @@
     return { gemini: 'Google Gemini', openai: 'OpenAI', anthropic: 'Claude', groq: 'Groq' }[p] || p || 'AI';
   }
 
+  /* Pull a JSON object out of a model reply.
+   *
+   * Models do three things that broke the old version (which simply took the
+   * first '{' and the last '}' and JSON.parse'd it):
+   *   - stop mid-object when the output budget runs out;
+   *   - emit two objects (a "thinking" one and the real answer);
+   *   - wrap the answer in prose that also contains braces.
+   * Each of those produced null and surfaced as "the model did not return a
+   * circuit", which told the student nothing they could act on. */
+  function balancedEnd(t, start) {
+    /* Index just past the object that starts at `start`, respecting strings
+       and escapes; returns -1 when the object never closes. */
+    var depth = 0, inStr = false, esc = false;
+    for (var i = start; i < t.length; i++) {
+      var ch = t[i];
+      if (inStr) {
+        if (esc) { esc = false; }
+        else if (ch === '\\') { esc = true; }
+        else if (ch === '"') { inStr = false; }
+        continue;
+      }
+      if (ch === '"') { inStr = true; continue; }
+      if (ch === '{' || ch === '[') depth++;
+      else if (ch === '}' || ch === ']') {
+        depth--;
+        if (depth === 0) return i + 1;
+      }
+    }
+    return -1;
+  }
+
+  /* Close an object that was cut off mid-write.
+   *
+   * The first version of this stripped a trailing "key": with a regex, which
+   * happily ate the whole `"components": [ … ]` section from the middle of the
+   * document and left a bare component object behind — it would have turned a
+   * truncated netlist into a DIFFERENT circuit silently. So: measure where the
+   * cut is relative to the open brackets, and only remove a dangling property
+   * that is currently open, never closed content. */
+  function repairTruncated(slice) {
+    var t = String(slice);
+    var stack = [], inStr = false, esc = false, lastComma = -1;
+    for (var i = 0; i < t.length; i++) {
+      var ch = t[i];
+      if (inStr) {
+        if (esc) esc = false;
+        else if (ch === '\\') esc = true;
+        else if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '"') { inStr = true; continue; }
+      if (ch === '{' || ch === '[') stack.push(ch);
+      else if (ch === '}' || ch === ']') stack.pop();
+      else if (ch === ',' && stack.length) lastComma = i;
+    }
+    var out = t;
+    /* A cut inside a string is only harmless if that string is a VALUE we can
+       close ("notes": "one sentence…"). If it is a key, the fragment has no
+       value at all and JSON cannot contain it, so the property is dropped. */
+    var tailSrc = t.slice(lastComma + 1);
+    var quotesInTail = tailSrc.split('"').length - 1;
+    var cutInString = inStr;
+    var cutInKey = cutInString && (quotesInTail % 2 === 1);
+    if (cutInString && !cutInKey) out += '"';
+    if ((cutInKey || !cutInString) && lastComma >= 0) {
+      /* an unterminated key/value pair (or a bare partial token) is dropped;
+         everything before the last comma is complete and is kept */
+      var dangling = tailSrc.replace(/[\s,]+$/, '');
+      var completeProp = /^\s*"[^"]*"\s*:\s*("[^"]*"|[-\d.eE+]+|true|false|null|\{.*\}|\[.*\])\s*,?\s*$/.test(dangling);
+      if (cutInKey || !completeProp) out = out.slice(0, lastComma);
+    }
+    out = out.replace(/[\s,]+$/, '');
+    for (var k = stack.length - 1; k >= 0; k--) {
+      out += stack[k] === '{' ? '}' : ']';
+    }
+    out = out.replace(/,\s*([}\]])/g, '$1');
+    return out;
+  }
+
+  function tryParse(slice) {
+    try { return JSON.parse(slice); } catch (e) {}
+    try { return JSON.parse(slice.replace(/,\s*([}\]])/g, '$1')); } catch (e2) {}
+    try { return JSON.parse(repairTruncated(slice)); } catch (e3) {}
+    return null;
+  }
+
+  function looksUseful(o) {
+    return !!(o && typeof o === 'object' &&
+      (Array.isArray(o.components) && o.components.length) || (o && o.error));
+  }
+
   function extractJson(text) {
     if (!text) return null;
     var t = String(text).trim();
     var fence = t.match(/```(?:json)?\s*([\s\S]*?)```/);
     if (fence) t = fence[1].trim();
-    var first = t.indexOf('{'), last = t.lastIndexOf('}');
-    if (first < 0 || last <= first) return null;
-    var slice = t.slice(first, last + 1);
-    try { return JSON.parse(slice); } catch (e) {
-      try { return JSON.parse(slice.replace(/,\s*([}\]])/g, '$1')); } catch (e2) { return null; }
+
+    /* Try every '{' in order; keep the first object that actually carries a
+       netlist. If none does, keep the largest object we managed to parse —
+       that is far more informative than returning null. */
+    var fallback = null, fallbackLen = 0;
+    for (var i = 0; i < t.length; i++) {
+      if (t[i] !== '{') continue;
+      var end = balancedEnd(t, i);
+      var slice = end > 0 ? t.slice(i, end) : t.slice(i);
+      var parsed = tryParse(slice);
+      if (parsed && looksUseful(parsed)) return parsed;
+      if (parsed) {
+        var len = JSON.stringify(parsed).length;
+        if (len > fallbackLen) { fallback = parsed; fallbackLen = len; }
+      }
     }
+    return fallback;
   }
 
   function arr(v) {
@@ -437,7 +539,11 @@
     var body = { contents: [{ parts: parts }] };
     if (!bare) {
       /* Newer models reject sampling parameters; try with them, retry bare on 400. */
-      body.generationConfig = { temperature: 0.15, responseMimeType: 'application/json', maxOutputTokens: 4096 };
+      /* 4096 was far too small for a reasoning-capable model: thinking tokens
+         are billed against this budget, so a model that pauses to think about
+         the diagram can exhaust it before writing a single JSON character and
+         return an empty candidate with finishReason MAX_TOKENS. */
+      body.generationConfig = { temperature: 0.15, responseMimeType: 'application/json', maxOutputTokens: 16384 };
     }
     return body;
   }
@@ -446,11 +552,22 @@
     var url = 'https://generativelanguage.googleapis.com/v1beta/models/' + model +
       ':generateContent?key=' + encodeURIComponent(key);
     return post(url, geminiBody(parts, bare)).then(function (d) {
-      var text = ((d.candidates && d.candidates[0] && d.candidates[0].content && d.candidates[0].content.parts) || [])
+      var cand = (d.candidates && d.candidates[0]) || {};
+      var text = ((cand.content && cand.content.parts) || [])
         .map(function (p) { return p.text || ''; }).join('');
+      var fr = cand.finishReason || (d.promptFeedback && d.promptFeedback.blockReason) || '';
+      if (fr === 'MAX_TOKENS') {
+        var tooLong = new Error('the model ran out of room before finishing the netlist (MAX_TOKENS). Try a simpler crop of the diagram, or describe the circuit in words.');
+        tooLong.code = 'MAX_TOKENS';
+        tooLong.partial = text;
+        throw tooLong;
+      }
       if (!text) {
-        var fr = (d.candidates && d.candidates[0] && d.candidates[0].finishReason) || '';
-        if (fr && fr !== 'STOP') throw new Error('model stopped early (' + fr.toLowerCase() + ')');
+        if (fr && fr !== 'STOP') {
+          var stopped = new Error('model stopped early (' + fr.toLowerCase().replace(/_/g, ' ') + ')');
+          stopped.code = fr;
+          throw stopped;
+        }
       }
       return { text: text, provider: 'gemini', model: model };
     });
@@ -467,6 +584,8 @@
           if (lastErr) {
             var e = new Error(lastErr.message);
             e.status = lastErr.status;
+            e.code = lastErr.code;     /* MAX_TOKENS etc. must survive the retry loop */
+            e.partial = lastErr.partial;
             e.tried = tried;
             throw e;
           }
@@ -477,6 +596,13 @@
         return geminiOnce(key, model, parts, plain).catch(function (e) {
           var msg = String((e && e.message) || e);
           var st = e && e.status;
+          /* A safety block or an exhausted output budget is a property of the
+             REQUEST, not of the model: trying eight more models burns eight
+             more calls and shows eight more failures for the same reason. */
+          if (e && (e.code === 'SAFETY' || e.code === 'MAX_TOKENS' || e.code === 'RECITATION' ||
+                    e.code === 'PROHIBITED_CONTENT' || e.code === 'BLOCKLIST')) {
+            stopAll = true; throw e;
+          }
           /* A rejected key or disabled API will never work on another model — stop. */
           if (/API_KEY_INVALID|API key not valid|PERMISSION_DENIED|SERVICE_DISABLED|is not enabled/i.test(msg)) {
             stopAll = true; throw e;
@@ -565,6 +691,24 @@
     ));
   }
 
+  /* A model reply that cannot be turned into a circuit is a normal event
+     (blocked photo, refusal, cut-off answer). Say which one it was and what
+     the student can do about it, rather than "the model did not return a
+     circuit", which is true, unhelpful and looks like a bug in their app. */
+  function unusable(out, what) {
+    var raw = String((out && out.text) || '').trim();
+    var err = new Error(
+      raw
+        ? 'the model replied with text that is not a netlist. Try a tighter crop of just the diagram, or type the circuit name instead.'
+        : 'the model returned nothing for that ' + (what || 'request') + '. Check the photo is a clear circuit diagram, or describe it in words.'
+    );
+    err.code = 'NO_CIRCUIT';
+    err.raw = raw.slice(0, 400);
+    err.provider = out && out.provider;
+    err.model = out && out.model;
+    return err;
+  }
+
   /* ------------------------------ public -------------------------------- */
   /* One tiny real call, so the student sees the provider's own answer. */
   function test(key) {
@@ -589,10 +733,10 @@
     var prompt = SCHEMA_HINT + (hint ? '\nThe student adds this context: "' + hint + '"\n' : '');
     return complete(key, prompt, imageDataUrl).then(function (out) {
       var spec = extractJson(out.text);
-      if (!spec) throw new Error('the model did not return a circuit');
+      if (!spec) throw unusable(out, 'photo');
       var clean = sanitise(spec);
       if (clean.error) throw new Error(clean.error === 'not a circuit'
-        ? 'that photo does not look like a circuit diagram'
+        ? 'that photo does not look like a circuit diagram — try a tighter crop, or pick a circuit from the library'
         : clean.error);
       clean.provider = providerName(out.provider);
       clean.ok = true;
@@ -604,7 +748,7 @@
     var prompt = TEXT_HINT + '\n\nThe student describes: "' + description + '"\n';
     return complete(key, prompt).then(function (out) {
       var spec = extractJson(out.text);
-      if (!spec) throw new Error('the model did not return a circuit');
+      if (!spec) throw unusable(out, 'description');
       var clean = sanitise(spec);
       if (clean.error) throw new Error(clean.error);
       clean.provider = providerName(out.provider);
@@ -617,7 +761,7 @@
     var prompt = EXPLAIN_HINT + '\n\n' + JSON.stringify(ctx, null, 1);
     return complete(key, prompt).then(function (out) {
       var spec = extractJson(out.text);
-      if (!spec) throw new Error('the model did not return an explanation');
+      if (!spec) throw unusable(out, 'explanation');
       return {
         ok: true,
         provider: providerName(out.provider),
@@ -636,6 +780,7 @@
     providerOf: providerOf,
     cleanKey: cleanKey,
     providerName: providerName,
+    unusable: unusable,
     read: read,
     generate: generate,
     explain: explain,
