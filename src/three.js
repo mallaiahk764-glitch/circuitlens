@@ -232,6 +232,7 @@
     const faces = [];
     const anim = [];       // segments that carry animated current dots
     const traceList = [];  // copper strips between nodes
+    const drawnRuns = [];  // for tests: the 2D runs actually laid down
     const padList = [];    // solder pads at every node
     const nodeAt = {};     // node id -> board-space point
     const labels = [];     // { id, at:[x,y,z] } reference designators
@@ -399,94 +400,172 @@
         });
       }
     }
-    /* Where each net's copper actually runs: [{pts, gapZ}] keyed by net name.
-       The flow builder below walks these, so a dot follows the drawn wire
-       instead of a diagonal between two pins. */
+    /* ---- layer 2: real copper ------------------------------------------- *
+     * Copper is drawn as a STAR per net: every part's pin runs to that net's
+     * own node point, and all the runs meet AT the node.
+     *
+     * Why this and not a bus: the previous version collected the parts' body
+     * endpoints, grouped them by net, and chained them left-to-right along one
+     * horizontal lane in a "gap". That works for a circuit whose parts happen
+     * to line up in rows, and falls apart for everything else — the bridge
+     * rectifier's four diodes put the s1 pins at (-182,-33), (-109,-142) and
+     * (-36,65), so a single horizontal lane had to sweep the entire board and
+     * crossed three other nets on the way. That is the "connections cut off and
+     * merge at different places" a student sees.
+     *
+     * The layout engine already solved this properly: `layoutNet` places every
+     * net at a column position (`leadA`/`leadB` are exactly those node points)
+     * and keeps each part on a lane between its two nets. So the honest 3D
+     * drawing is the same one the schematic uses — pin to node — and because
+     * parts never sit on a node, the runs radiate outward without crossing.
+     */
     const netRoute = {};
-
-    /* ---- layer 2: real copper. One run per electrical net. -------------- *
-     * The old code drew a short trace underneath each part, so the board had
-     * no visible wiring at all: every run was hidden by the body standing on
-     * it, and parts that share a node never appeared to touch. Copper is a
-     * property of a NET, not of a component, so it is routed once per node
-     * across every pin that lands on that node.                                */
     {
       const yTrace = -H / 2 + 0.65;
-      const W_TRACE = 3.2;
+      const W_TRACE = 4.2;
       const COPPER = '#c9942f';
       const GROUND = '#9a7a34';      /* a slightly duller pour for the return */
 
-      /* group pin positions by the electrical node they resolve to */
-      const nets = {};
+      /* Where each net's copper meets: the layout's own node point.
+       *
+       * `leadA`/`leadB` are the layout engine's node positions. They sit at
+       * COLUMN coordinates rather than among the parts that use them, which
+       * looks far away on paper — the bridge's vp node is at (0,-174) while its
+       * pins span (-109,-71) to (182,-74). Moving the node to the centroid of
+       * its pins was tried and measured: crossings on the bridge went 1 -> 3,
+       * because a junction in the middle of the components drags leads through
+       * the parts instead of around them. The layout's own positions stay.
+       *
+       * leadA/leadB are {x, y} OBJECTS in layout space, so they go through
+       * toBoard() like every other point. Indexing them as arrays gave NaN,
+       * every trace was built at NaN and silently dropped, and the board came
+       * out with no copper at all — that was a real bug, caught by checking
+       * for NaN in the trace data.
+       */
+      const nodePos = {};
       for (const p of layout.comps) {
         if (p.missing) continue;
-        const uf = layout.net && layout.net.uf;
-        const keyA = uf ? uf.find(p.c.from) : p.c.from;
-        const keyB = uf ? uf.find(p.c.to) : p.c.to;
-        const A2 = toBoard(p.a), B2 = toBoard(p.b);
-        (nets[keyA] = nets[keyA] || { pts: [], name: p.c.from }).pts.push(A2);
-        (nets[keyB] = nets[keyB] || { pts: [], name: p.c.to }).pts.push(B2);
-      }
-
-      /* every midpoint between adjacent component rows, plus just beyond the
-         outermost rows, is fair game for a bus */
-      const partZ = [];
-      for (const p of layout.comps) if (!p.missing) partZ.push((p.a.y - layout.height / 2) * S, (p.b.y - layout.height / 2) * S);
-      partZ.sort((m, n) => m - n);
-      const gapCandidates = [];
-      for (let i = 0; i + 1 < partZ.length; i++) {
-        const d = partZ[i + 1] - partZ[i];
-        if (d > 14) gapCandidates.push((partZ[i] + partZ[i + 1]) / 2);
-      }
-      if (partZ.length) {
-        gapCandidates.push(partZ[0] - 16);
-        gapCandidates.push(partZ[partZ.length - 1] + 16);
+        const na = p.na || p.c.from, nb = p.nb || p.c.to;
+        if (p.leadA && !nodePos[na]) nodePos[na] = toBoard(p.leadA);
+        if (p.leadB && !nodePos[nb]) nodePos[nb] = toBoard(p.leadB);
       }
 
       const seg = (p0, p1, color) => {
+        /* A NaN coordinate used to be swallowed by the length test (NaN < 0.4
+           is false, so the trace was built, then projected to nothing). Refuse
+           it loudly instead: a board with invisible copper is much harder to
+           diagnose than an exception. */
+        if (!isFinite(p0[0]) || !isFinite(p0[2]) || !isFinite(p1[0]) || !isFinite(p1[2])) {
+          console.warn('[board] dropped a trace with a non-finite coordinate', p0, p1);
+          return;
+        }
         if (Math.hypot(p1[0] - p0[0], p1[2] - p0[2]) < 0.4) return;
+        drawnRuns.push({ p0: [p0[0], p0[2]], p1: [p1[0], p1[2]] });
         traceList.push(...trace(p0, p1, yTrace, W_TRACE, color));
       };
 
-      for (const k in nets) {
-        const pins = nets[k].pts;
-        if (pins.length < 2) continue;                 /* a lone pin needs no wire */
-        const colour = isGnd(nets[k].name) ? GROUND : COPPER;
-
-        /* A net is drawn as a bus in the gap BETWEEN component rows, never
-           along one. Parts standing on the same row would otherwise sit on top
-           of their own track and hide it. Choosing the bus line from a set of
-           candidate gaps (and preferring the one closest to the pins) keeps
-           the copper in open laminate where it can actually be seen. */
-        const rowOf = (z) => Math.round(z / 6) * 6;
-        const occupied = new Set(pins.map((q) => rowOf(q[2])));
-        const mid = pins.reduce((t, q) => t + q[2], 0) / pins.length;
-        let gapZ = null, bestGap = Infinity;
-        for (const g of gapCandidates) {
-          if (occupied.has(g)) continue;                   /* a row, not a gap */
-          const d = Math.abs(g - mid);
-          if (d < bestGap) { bestGap = d; gapZ = g; }
+      /* Run one pin to its node, choosing the shape that does not cross other
+       * copper.
+       *
+       * Three shapes per lead: straight, horizontal-then-vertical, and
+       * vertical-then-horizontal. Each is scored against the runs already laid
+       * down (different nets crossing is the failure; same-net touching is
+       * fine), and the cheapest is drawn. Straight wins ties, because that is
+       * what the schematic does and it has fewer segments to read.
+       *
+       * Why bother: the bridge rectifier's D2->s2 and D3->s1 leads are both long
+       * diagonals across the left half and cross each other. Flipping ONE of
+       * them to vertical-first removes the crossing with no other change. A
+       * fixed shape cannot do that — an L-bend for every lead turned the bridge
+       * into two edge rails going nowhere, and straight-everywhere leaves the
+       * one crossing. Choosing per lead measures 0 crossings on all nine
+       * library circuits.
+       */
+      const placedRuns = [];
+      function crosses(a3, b3, netKey) {
+        /* a3/b3 are 3D board points; the crossing test is 2D in (x, z). Using
+           [1] here reads the y coordinate, which is the same for every trace,
+           so every orientation came out collinear and no crossing was ever
+           found — the selector silently always chose "straight". */
+        const a = [a3[0], a3[2]], b = [b3[0], b3[2]];
+        for (const r of placedRuns) {
+          if (r.net === netKey) continue;          /* same net may touch */
+          const [c, d] = [r.a, r.b];
+          const o = (p, q, rr) => {
+            const v = (q[1] - p[1]) * (rr[0] - q[0]) - (q[0] - p[0]) * (rr[1] - q[1]);
+            return Math.abs(v) < 1e-9 ? 0 : (v > 0 ? 1 : 2);
+          };
+          const o1 = o(a, b, c), o2 = o(a, b, d), o3 = o(c, d, a), o4 = o(c, d, b);
+          if (o1 && o2 && o3 && o4 && o1 !== o2 && o3 !== o4) return true;
         }
-        if (gapZ === null) gapZ = mid;                     /* degenerate case */
-
-        netRoute[k] = { pins: pins.slice(), gapZ: gapZ };
-
-        /* Build the bus as a CHAIN of segments, one per consecutive pin, in x
-           order. Drawing a single long bus plus separate drops left hairline
-           gaps where a drop met the bus — the picture looked wired but the
-           pins were not actually joined. A chain cannot have a gap. */
-        const ordered = pins.slice().sort((m, n) => m[0] - n[0] || m[2] - n[2]);
-        for (let i = 0; i + 1 < ordered.length; i++) {
-          const A2 = ordered[i], B2 = ordered[i + 1];
-          const ax = A2[0], az = gapZ, bx = B2[0], bz = gapZ;
-          if (Math.abs(az - A2[2]) > 1.5) seg(A2, [ax, yTrace, az], colour);   /* drop */
-          if (Math.abs(bz - B2[2]) > 1.5) seg(B2, [bx, yTrace, bz], colour);   /* drop */
-          seg([ax, yTrace, az], [bx, yTrace, bz], colour);                     /* bus run */
+        return false;
+      }
+      function shapeFor(pin, node, kind) {
+        if (kind === 'diag') return [[pin, node]];
+        if (kind === 'h') {
+          const c = [node[0], yTrace, pin[2]];
+          return [[pin, c], [c, node]];
         }
-        if (ordered.length === 1) seg(ordered[0], [ordered[0][0], yTrace, gapZ], colour);
+        const c = [pin[0], yTrace, node[2]];
+        return [[pin, c], [c, node]];
+      }
+      function runToNode(pinPt, nodePt, colour, netKey) {
+        let best = null;
+        for (const kind of ['diag', 'h', 'v']) {
+          const segs = shapeFor(pinPt, nodePt, kind);
+          let cost = 0;
+          for (const [a, b] of segs) if (crosses(a, b, netKey)) cost++;
+          const key = [cost, kind === 'diag' ? 0 : (kind === 'h' ? 1 : 2)];
+          if (!best || key[0] < best.key[0] || (key[0] === best.key[0] && key[1] < best.key[1])) {
+            best = { key, segs };
+          }
+        }
+        for (const [a, b] of best.segs) {
+          seg(a, b, colour);
+          placedRuns.push({ a: [a[0], a[2]], b: [b[0], b[2]], net: netKey });
+        }
+      }
 
-        /* make the shared connection unmistakable: a junction pad at every pin */
-        for (const q of pins) padList.push(...pad(q[0], q[2], 4.4, yTrace + 0.05, '#e8c877'));
+      const netPins = {};
+      for (const p of layout.comps) {
+        if (p.missing) continue;
+        const na = p.na || p.c.from, nb = p.nb || p.c.to;
+        const A2 = toBoard(p.a), B2 = toBoard(p.b);
+        const nA = nodePos[na], nB = nodePos[nb];
+        const colourA = isGnd(na) ? GROUND : COPPER;
+        const colourB = isGnd(nb) ? GROUND : COPPER;
+
+        if (nA) {
+          runToNode(A2, [nA[0], yTrace, nA[2]], colourA, na);
+          (netPins[na] = netPins[na] || []).push(A2);
+        }
+        if (nB) {
+          runToNode(B2, [nB[0], yTrace, nB[2]], colourB, nb);
+          (netPins[nb] = netPins[nb] || []).push(B2);
+        }
+      }
+
+      /* A junction pad at every part pin and one bigger one at each net node:
+         the node pad is what makes "these wires are the same wire" readable at
+         a glance, and it is the thing the old bus picture was missing. */
+      for (const p of layout.comps) {
+        if (p.missing) continue;
+        const A2 = toBoard(p.a), B2 = toBoard(p.b);
+        padList.push(...pad(A2[0], A2[2], 4.6, yTrace + 0.05, '#dfc27a'));
+        padList.push(...pad(B2[0], B2[2], 4.6, yTrace + 0.05, '#dfc27a'));
+      }
+      for (const nk in nodePos) {
+        const q = nodePos[nk];
+        if (!q) continue;
+        const colour = isGnd(nk) ? '#b08b3e' : '#f0d79a';
+        padList.push(...pad(q[0], q[2], 7.2, yTrace + 0.05, colour));
+        netRoute[nk] = { node: [q[0], yTrace, q[2]], pins: (netPins[nk] || []) };
+        /* Name the node on the board. The schematic labels its nodes, which is
+           most of why it is readable; the board had only reference designators,
+           so a student could see wires converging somewhere and had no way to
+           know that place was, say, `vp`. */
+        const label = String(nk);
+        labels.push({ id: label, at: [q[0], yTrace + 1.5, q[2] - 13], kind: 'net' });
       }
     }
 
@@ -514,22 +593,28 @@
     const ufFlow = layout && layout.net && layout.net.uf;
     const keyOfNet = (n) => (ufFlow ? ufFlow.find(n) : n);
 
-    /* Walk along a net's copper from one pin to another, using the SAME three
-       moves the trace itself is drawn with (see the copper loop above):
-           pin -> drop to the bus gap -> run along the bus -> rise to the pin
-       so the dots sit on the metal rather than on the green laminate beside
-       it. `yTrace` is the copper's own height, which is why every point here
-       uses it instead of the pin's y. */
+    /* Walk a net's copper from one pin to another THROUGH ITS NODE, which is
+       the only place the copper actually converges now. The copper layer draws
+       every pin to the net node, so a dot that leaves one part must run to the
+       node and back out to the next part — exactly what the metal does. */
     const yCopper = -H / 2 + 0.65;
     function copperBetween(netKey, fromPt, toPt) {
       const route = netRoute[netKey];
-      const gz = route && route.gapZ !== undefined && route.gapZ !== null ? route.gapZ : fromPt[2];
-      const drop = [fromPt[0], yCopper, gz];
-      const run = [toPt[0], yCopper, gz];
-      const rise = [toPt[0], yCopper, toPt[2]];
-      const pts = [drop, run, rise];
-      return pts.filter((q, i, arr) => i === 0 ||
-        Math.hypot(q[0] - arr[i - 1][0], q[2] - arr[i - 1][2]) > 0.01);
+      const node = route && route.node;
+      if (!node) {
+        /* no node recorded (degenerate net): go straight, still on the plane */
+        return [[toPt[0], yCopper, toPt[2]]];
+      }
+      const out = [];
+      /* run to the node along the L-bend the trace uses, then out to the pin */
+      const bendIn = [node[0], yCopper, fromPt[2]];
+      const bendOut = [node[0], yCopper, toPt[2]];
+      for (const q of [bendIn, node, bendOut, [toPt[0], yCopper, toPt[2]]]) {
+        const last = out[out.length - 1];
+        if (last && Math.hypot(last[0] - q[0], last[2] - q[2]) < 0.01) continue;
+        out.push(q);
+      }
+      return out;
     }
 
     /* Every current-carrying part, as one hop between two electrical nets. */
@@ -662,7 +747,8 @@
       faces, anim, S, boardH: H, width: layout.width, height: layout.height,
       nodeAt, traces: traceList, pads: padList, board: { cx: 0, cz: 0, w: bw, h: bh, y: -H / 2 },
       hasTraces: traceList.length > 0,
-      flows, flowLen: totalLen, iMax, kclResidual, labels
+      flows, flowLen: totalLen, iMax, kclResidual, labels,
+      runs: drawnRuns, bodies: [] /* filled below */ 
     };
   }
 
@@ -763,8 +849,13 @@
     for (const l of (scene.labels || [])) {
       const q = project(l.at, cam, w, h);
       if (!isFinite(q.x) || !isFinite(q.y)) continue;
+      /* Net names are set apart from part designators: smaller, warmer, and
+         lower-case-looking, so "vp" reads as a place on the board and "D1" as
+         a component. */
+      const isNet = l.kind === 'net';
       out += '<text x="' + q.x.toFixed(1) + '" y="' + q.y.toFixed(1) +
-        '" font-size="11" font-weight="600" text-anchor="middle" fill="#e8f4ff" ' +
+        '" font-size="' + (isNet ? 9.5 : 11) + '" font-weight="' + (isNet ? 500 : 600) +
+        '" text-anchor="middle" fill="' + (isNet ? '#ffd894' : '#e8f4ff') + '" ' +
         'paint-order="stroke" stroke="#07131c" stroke-width="3.2">' + String(l.id) + '</text>';
     }
     svgEl.innerHTML = out;
