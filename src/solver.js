@@ -1037,28 +1037,38 @@
     // families: one curve per value of sweep #2 (if present); x axis walks sweep #1
     const famSeq = inner || [null];
 
+    /* One clone and one restore per curve, not per point: the old version
+       deep-copied the whole circuit and rebuilt the system 120 times, which
+       made the transfer curve 250 ms on its own. Also hand each point the
+       previous solution as its starting guess, so Newton continues along the
+       curve instead of restarting cold and running source stepping. */
+    const applySweepTo = (cc, sw, val) => {
+      if (!cc) return;
+      if (cc.type === 'vsource' || cc.type === 'isource') {
+        cc.wave = 'dc'; cc.value = val; cc.amp = val;
+      } else if (cc.type === 'resistor' || cc.type === 'pot' || cc.type === 'bulb') {
+        cc.value = val;
+      } else if (cc.type === 'capacitor' || cc.type === 'inductor') {
+        cc.value = val;
+      } else if (cc.type === 'zener') {
+        cc.vbr = val;
+      }
+    };
+
     for (const fv of famSeq) {
       const xs = [], ys = [];
+      let lastRes = null;
       for (const xv of seqs[0]) {
-        const comp = JSON.parse(JSON.stringify(circuit));
+        const comp = { components: circuit.components.map((c) => Object.assign({}, c)) };
         const applySweep = (sw, val) => {
-          const cc = comp.components.find((k) => k.id === sw.component);
-          if (!cc) return;
-          if (cc.type === 'vsource' || cc.type === 'isource') {
-            cc.wave = 'dc'; cc.value = val; cc.amp = val;
-          } else if (cc.type === 'resistor' || cc.type === 'pot' || cc.type === 'bulb') {
-            cc.value = val;
-          } else if (cc.type === 'capacitor' || cc.type === 'inductor') {
-            cc.value = val;
-          } else if (cc.type === 'zener') {
-            cc.vbr = val;
-          }
+          applySweepTo(comp.components.find((k) => k.id === sw.component), sw, val);
         };
         applySweep(sweeps[0], xv);
         if (inner) applySweep(sweeps[1], fv);
         const sys = build(comp);
-        const r = newton(sys, null, 0, null, {});
+        const r = newton(sys, null, 0, lastRes ? { x: lastRes.x } : null, {});
         if (!r) { xs.push(NaN); ys.push(NaN); continue; }
+        lastRes = r;
         xs.push(autoX ? xv : evalExpr(xExpr, r));
         ys.push(evalExpr(yExpr, r));
       }
