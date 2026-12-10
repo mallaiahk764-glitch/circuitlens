@@ -80,9 +80,14 @@
         <text x="0" y="${ac ? 4 : -12}" font-size="8" fill="var(--wire)" text-anchor="middle">${ac ? '' : '+'}</text>`;
     },
     isource(c) {
+      /* The arrow points the way conventional current is pushed: from `from`
+         to `to`. It used to be a fixed glyph pointing one way no matter how the
+         part was placed, so a source drawn right-to-left came out mirrored —
+         the app pointed its 10 A arrow at NODE_B while the book draws it
+         pointing the other way. */
       return `<circle cx="0" cy="0" r="13" fill="var(--glyph-fill)" stroke="var(--wire)" stroke-width="1.6"/>
-        <line x1="0" y1="7" x2="0" y2="-7" stroke="var(--wire)" stroke-width="1.6"/>
-        <path d="M 0 -7 l -3.5 5 l 7 0 Z" fill="var(--wire)"/>`;
+        <line x1="0" y1="8" x2="0" y2="-8" stroke="var(--wire)" stroke-width="1.6"/>
+        <path d="M 0 8 l -3.6 -5.2 l 7.2 0 Z" fill="var(--wire)"/>`;
     },
     switch(c) {
       return `<circle cx="-7" cy="0" r="2.2" fill="var(--wire)"/>
@@ -608,6 +613,9 @@
         const qb = bn0 ? pos(bn0) : null;
         if (qb && qb.x > x + 1) flip = -1;   // base on the right: mirror the glyph
       }
+      /* the real nodes this part sits between, before any lane offset */
+      const nodeA_ = p.leadA || a;
+      const nodeB_ = p.leadB || b;
       const t1 = { x: x - dx * half, y: y - dy * half };
       const t2 = { x: x + dx * half, y: y + dy * half };
       /* endpoints of the glyph along its true axis */
@@ -636,10 +644,6 @@
           wires += `<path d="${route(plus, { x: x - 15, y: y + 7 })}" stroke="var(--wire)" stroke-width="1.9" fill="none"/>`;
         }
       } else {
-        /* net mode: join the glyph back to the true node even when the part sits
-           on a lane beside it */
-        const srcA = p.leadA || a;      /* the real node this part sits between */
-        const srcB = p.leadB || b;
         if (netMode) {
           /* the part lies on its dog-leg; these two runs join that dog-leg to
              the nodes it belongs to, so every part keeps its own two nodes */
@@ -650,10 +654,10 @@
             return `<path d="M ${node.x.toFixed(1)} ${node.y.toFixed(1)} L ${end.x.toFixed(1)} ${node.y.toFixed(1)} L ${end.x.toFixed(1)} ${end.y.toFixed(1)}"
               stroke="var(--wire)" stroke-width="1.9" fill="none"/>`;
           };
-          wires += arm(srcA, g1) + arm(srcB, g2);
+          wires += arm(nodeA_, g1) + arm(nodeB_, g2);
         } else {
-          wires += `<path d="${route(srcA, t1)}" stroke="var(--wire)" stroke-width="1.9" fill="none" stroke-linejoin="round"/>`;
-          wires += `<path d="${route(t2, srcB)}" stroke="var(--wire)" stroke-width="1.9" fill="none" stroke-linejoin="round"/>`;
+          wires += `<path d="${route(nodeA_, t1)}" stroke="var(--wire)" stroke-width="1.9" fill="none" stroke-linejoin="round"/>`;
+          wires += `<path d="${route(t2, nodeB_)}" stroke="var(--wire)" stroke-width="1.9" fill="none" stroke-linejoin="round"/>`;
         }
       }
 
@@ -667,7 +671,17 @@
         const anodeAtBottom = (anodeNode === L.bottomNode || anodeNode === (L.ground));
         if (anodeAtBottom) mirror = ' scale(1 -1)';
       }
-      glyphs += `<g transform="translate(${x} ${y}) rotate(${rot})${mirror}"
+      /* a current source must point along its own from -> to, so flip it when
+         the part runs the other way along the page */
+      let srcFlip = '';
+      if (c.type === 'isource' || c.type === 'vsource') {
+        const ux2 = Math.cos(rot * Math.PI / 180), uy2 = Math.sin(rot * Math.PI / 180);
+        const toEnd = { x: x + ux2, y: y + uy2 };
+        const aimAt = nodeB_;
+        const dot = (aimAt.x - x) * ux2 + (aimAt.y - y) * uy2;
+        if (dot < 0) srcFlip = ' rotate(180)';
+      }
+      glyphs += `<g transform="translate(${x} ${y}) rotate(${rot})${srcFlip}${mirror}"
         data-id="${esc(c.id)}" data-type="${esc(c.type)}">${G[kind](c)}</g>`;
 
       const val = valueLabel(c);
@@ -729,7 +743,10 @@
       for (const id of Object.keys(L.posById)) {
         if (id === gid) continue;
         const q = L.posById[id];
-        const label = id.replace(/^n_/, '').replace(/_/g, '_');
+        /* Show the node name EXACTLY as the book prints it. Stripping a
+           leading "n_" turned NODE_A into lowercase "node_a" and made the
+           drawing look like a different circuit from the page. */
+        const label = id;
         nodesSvg += `<text x="${q.x}" y="${q.y - 8}" font-size="10" text-anchor="middle"
           paint-order="stroke" stroke="#0b1119" stroke-width="3.2"
           fill="var(--label-dim)">${esc(label)}</text>`;
