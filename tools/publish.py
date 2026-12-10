@@ -60,24 +60,49 @@ def remote_sha(path, token):
     return js.get('sha') if st == 200 else None
 
 
+def remote_size(path, token):
+    st, js = call(API + path + '?ref=' + BRANCH, token=token)
+    return js.get('size') if st == 200 else None
+
+
+# local file -> path in the repository. The built page must land on the root
+# index.html (that is what Pages serves); publishing it under dist/ would leave
+# the template in place.
+TARGET = {
+    'dist/index.html': 'index.html',
+}
+
+
 def put(path, token):
+    target = TARGET.get(path, path)
     if not os.path.exists(path):
         print('  skip  %-30s (no such file)' % path)
         return True
     local = sha_of(path)
-    cur = remote_sha(path, token)
-    if cur == local:
+    cur = remote_sha(target, token)
+    # Size alone is not a safe skip test: the 11,153-byte template and the
+    # 11,353-byte source kept the same length while differing in content, so a
+    # stale remote was reported as "same" and the deploy stayed wrong. Never
+    # trust one signal for "nothing to do".
+    rsize = remote_size(target, token)
+    lsize = os.path.getsize(path)
+    if cur == local and rsize == lsize:
         print('  same  %-30s' % path)
         return True
+    if cur == local and rsize is not None and rsize != lsize:
+        # Same blob sha but a different byte count means the remote copy is not
+        # what we think it is; fall through and overwrite it.
+        print('  !     %-30s remote %d B, local %d B — forcing' % (path, rsize, lsize))
     payload = {'message': 'Update ' + os.path.basename(path),
                'content': base64.b64encode(open(path, 'rb').read()).decode(),
                'branch': BRANCH}
     if cur:
         payload['sha'] = cur
-    st, js = call(API + path, 'PUT', payload, token)
+    st, js = call(API + target, 'PUT', payload, token)
     ok = st in (200, 201)
-    print('  %s  %-30s %s %s' % ('sent' if ok else 'FAIL', path, st,
-                                 '' if ok else js.get('message', '')))
+    print('  %s  %-30s %s %s' % ('sent' if ok else 'FAIL',
+                                 path + ('' if target == path else ' -> ' + target),
+                                 st, '' if ok else js.get('message', '')))
     return ok
 
 
