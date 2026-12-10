@@ -72,13 +72,52 @@
   function boot() {
     build();
     wire();
-    T.key = loadKey();
     updateKeyState();
   }
 
-  function loadKey() {
+  /* The student's own key, or '' — a pure read used for wording the panel. */
+  function ownKey() {
     try { return (CL.ui && CL.ui.State && CL.ui.State.key) || localStorage.getItem('cl_key') || ''; }
     catch (e) { return ''; }
+  }
+
+  /* What answers the next question, without spending anything or opening
+     anything: returns the key to use, or '' and explains why in the panel. */
+  function loadKey() {
+    var own = ownKey();
+    if (own) return own;
+    if (CL.ui && CL.ui.aiBlocked) {
+      var why = CL.ui.aiBlocked();
+      if (why === 'signin') {
+        $('#tutorKeyRow').hidden = false;
+        footer('The shared key needs an account. Sign in from the header, or paste your own key above — the simulation itself never needs either.');
+        return '';
+      }
+      if (why === 'cap') {
+        $('#tutorKeyRow').hidden = false;
+        footer('Today’s shared key allowance is used up. Paste your own key above for unlimited questions — the simulation keeps running regardless.');
+        return '';
+      }
+    }
+    try { return CL.ai && CL.ai.resolveKey ? CL.ai.resolveKey('') : ''; } catch (e) { return ''; }
+  }
+
+  /* The one line under the input. Every state gets a truthful sentence. */
+  function footer(text) {
+    var f = $('#tutorFoot');
+    if (f) f.textContent = text;
+  }
+
+  function settleFooter() {
+    if (ownKey()) { footer('Answers use your own key and stay in this browser. The simulation keeps running while you read.'); return; }
+    if (!CL.ui || !CL.ui.aiBlocked) return;
+    var why = CL.ui.aiBlocked();
+    if (why === 'signin') footer('Ask with the shared key after you sign in — or paste your own key. The simulation never needs either.');
+    else if (why === 'cap') footer('Shared key allowance used up today. Add your own key for unlimited questions.');
+    else {
+      var left = CL.ui.capLeft ? CL.ui.capLeft() : null;
+      footer('Using the shared key' + (left != null ? ' — ' + left + ' questions left today' : '') + '. The simulation keeps running while you read.');
+    }
   }
 
   function build() {
@@ -111,6 +150,8 @@
             <span id="tutorCtx">no circuit</span>
           </div>
           <div class="tutor-head-btns">
+            <button class="btn tiny" id="tutorDepth" title="Quick answers use Flash; Deep uses the slower, stronger model"
+                    aria-pressed="false">Flash</button>
             <button class="btn tiny" id="tutorClear" title="Clear this conversation">Clear</button>
             <button class="btn tiny tutor-x" id="tutorClose" title="Close the tutor (Esc)" aria-label="Close the tutor">
               <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round"><path d="M5 5l14 14M19 5L5 19"/></svg>
@@ -140,6 +181,16 @@
     if (tab) tab.addEventListener('click', () => (T.open ? close() : open()));
 
     $('#tutorClose').addEventListener('click', close);
+    var depthBtn = $('#tutorDepth');
+    if (depthBtn) {
+      try { T.deep = localStorage.getItem('cl_tutor_depth') === 'deep'; } catch (e) {}
+      paintDepth();
+      depthBtn.addEventListener('click', function () {
+        T.deep = !T.deep;
+        try { localStorage.setItem('cl_tutor_depth', T.deep ? 'deep' : 'flash'); } catch (e) {}
+        paintDepth();
+      });
+    }
     /* Esc closes the drawer. It is the shortcut people try first, and it makes
        "shut it for a minute" work without hunting for a button. */
     document.addEventListener('keydown', (e) => {
@@ -224,6 +275,7 @@
     paintLog();
     paintSuggestions();
     syncFromState();
+    settleFooter();
     setTimeout(() => { const i = $('#tutorInput'); if (i) i.focus(); }, 320);
   }
 
@@ -241,6 +293,19 @@
 
   function toggle() { T.open ? close() : open(); }
 
+  /* One button, two states. "Deep" is the honest word for it: answers cost
+     noticeably more time and quota, so it is never the default. */
+  function paintDepth() {
+    var b = $('#tutorDepth');
+    if (!b) return;
+    b.textContent = T.deep ? 'Deep' : 'Flash';
+    b.setAttribute('aria-pressed', T.deep ? 'true' : 'false');
+    b.classList.toggle('on', !!T.deep);
+    b.title = T.deep
+      ? 'Deep answers use the slower, stronger model — press for quick Flash answers'
+      : 'Quick answers use Flash — press for the slower, stronger model';
+  }
+
   /* Header line: what the tutor is looking at. */
   function syncFromState() {
     const st = (CL.ui && CL.ui.State) || {};
@@ -249,12 +314,16 @@
     if (!st.circuit) { ctxEl.textContent = 'open a circuit first'; return; }
     const n = (st.circuit.components || []).length;
     const src = (st.circuit.components || []).find((c) => c.type === 'vsource' || c.type === 'isource');
-    let line = (st.title || 'circuit') + ' · ' + n + ' parts';
+    let detail = n + ' parts';
     if (src) {
       const v = src.amp !== undefined && src.amp !== null ? src.amp : src.value;
-      line += ' · ' + (src.wave && src.wave !== 'dc' ? src.wave + ' ' : '') + fmtNum(v) + (src.type === 'isource' ? ' A' : ' V');
+      detail += ' · ' + (src.wave && src.wave !== 'dc' ? src.wave + ' ' : '') + fmtNum(v) + (src.type === 'isource' ? ' A' : ' V');
     }
-    ctxEl.textContent = line;
+    /* Three buttons crowd a 430px header. The name is what the student needs
+       at a glance; the part count and supply go in the tooltip, where they
+       are one hover away and never push the name into an ellipsis. */
+    ctxEl.textContent = (st.title || 'circuit');
+    ctxEl.title = (st.title || 'circuit') + ' · ' + detail;
   }
   function fmtNum(v) {
     const x = Math.abs(v);
@@ -389,12 +458,20 @@
     if (!CL.ui || !CL.ui.State || !CL.ui.State.circuit) {
       toast('Open a circuit first, then ask'); return;
     }
-    T.key = loadKey();
+    /* Own key first; the shared key costs the owner money, so it is spent
+       through CL.ui.spendAi, which enforces sign-in and the daily cap. */
+    var own = ownKey();
+    if (!own && CL.ui && CL.ui.spendAi && CL.ui.spendAi('tutor') === false) {
+      settleFooter();
+      return;
+    }
+    T.key = own || (CL.ai && CL.ai.resolveKey ? CL.ai.resolveKey('') : '');
     if (!T.key) {
       $('#tutorKeyRow').hidden = false;
       const ki = $('#tutorKeyInput'); if (ki) ki.focus();
       toast('Add an API key to talk to the tutor'); return;
     }
+    settleFooter();
 
     input.value = '';
     input.style.height = 'auto';
@@ -413,7 +490,7 @@
       const out = await CL.ai.chat(q, history, ctx, T.key, (piece, full) => {
         got = true;
         appendToLast(piece, full);
-      });
+      }, T.deep ? 'deep' : 'flash');
       const last = T.messages[T.messages.length - 1];
       last.content = out.text || last.content || '';
       last.streaming = false;
@@ -485,16 +562,13 @@
     updateKeyState();
   }
 
+  /* Called at boot and after the key row changes. Pure: it must never call
+     spendAi, or merely loading the page would open the sign-in sheet. */
   function updateKeyState() {
     const row = $('#tutorKeyRow');
-    const foot = $('#tutorFoot');
-    const has = !!loadKey();
+    const has = !!ownKey() || !!(CL.ai && CL.ai.resolveKey && CL.ai.resolveKey(''));
     if (row) row.hidden = has ? true : false;
-    if (foot) {
-      foot.textContent = has
-        ? 'Answers use your key and stay in this browser. The simulation keeps running while you read.'
-        : 'Add an API key above to ask questions. The simulation works without one.';
-    }
+    settleFooter();
   }
 
   function toast(m) {
