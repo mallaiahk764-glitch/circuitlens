@@ -379,6 +379,101 @@ async function modelTier() {
   check('and does not retry the whole model list', tried <= 1, tried);
 }
 
+/* --------------------------------------------------------- tutor / streaming */
+/* Streaming is the part of the tutor that is easiest to get subtly wrong and
+ * hardest to notice: a parser that drops the last chunk still looks fine, and
+ * a retry loop that widens forever never returns at all (that one hung a real
+ * test for two minutes). Every provider's wire format is exercised here. */
+async function tutorTier() {
+  const fs2 = require('fs');
+
+  function loadStreamer(chunks, opts) {
+    opts = opts || {};
+    const body = chunks.map((c) => 'data: ' + c).join('\n\n') + '\n\n';
+    const ctx = {
+      window: {}, console, setTimeout, clearTimeout, TextEncoder,
+      localStorage: { getItem: () => null, setItem: () => {} },
+      fetch: () => Promise.resolve({
+        ok: !opts.status, status: opts.status || 200,
+        text: () => Promise.resolve(opts.status ? JSON.stringify({ error: { message: opts.err || 'bad key' } }) : body),
+        body: {
+          getReader() {
+            const parts = body.match(/[\s\S]{1,25}/g) || [];
+            let i = 0;
+            return { read: () => Promise.resolve(i >= parts.length
+              ? { done: true }
+              : { done: false, value: new TextEncoder().encode(parts[i++]) }) };
+          }
+        }
+      })
+    };
+    ctx.window = ctx;
+    vm.createContext(ctx);
+    vm.runInContext(fs2.readFileSync(path.join(SRC, 'ai.js'), 'utf8'), ctx, { filename: 'ai.js' });
+    return ctx.CL.ai;
+  }
+
+  const gChunks = [
+    JSON.stringify({ candidates: [{ content: { parts: [{ text: 'A capacitor ' }] } }] }),
+    JSON.stringify({ candidates: [{ content: { parts: [{ text: 'stores charge.' }] } }] })
+  ];
+  const KEY = 'AIzaTESTKEY000000000000000000000000000';
+
+  const pieces = [];
+  const out = await loadStreamer(gChunks).chat('why?', [], { title: 't' }, KEY, (p) => pieces.push(p));
+  check('gemini streaming joins every chunk', out.text === 'A capacitor stores charge.', out.text);
+  check('and reports each piece as it arrives', pieces.length === 2 && pieces[0] === 'A capacitor ', JSON.stringify(pieces));
+
+  const oa = [
+    JSON.stringify({ choices: [{ delta: { content: 'The diode ' } }] }),
+    JSON.stringify({ choices: [{ delta: { content: 'conducts.' } }] }),
+    '[DONE]'
+  ];
+  const oaOut = await loadStreamer(oa).chat('why?', [], {}, 'sk-proj-ABCDEFGHIJKLMNOPQRSTUV');
+  check('openai streaming works', oaOut.text === 'The diode conducts.', oaOut.text);
+
+  const an = [
+    JSON.stringify({ type: 'content_block_delta', delta: { text: 'Half of ' } }),
+    JSON.stringify({ type: 'content_block_delta', delta: { text: 'each cycle.' } })
+  ];
+  const anOut = await loadStreamer(an).chat('why?', [], {}, 'sk-ant-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123');
+  check('anthropic streaming works', anOut.text === 'Half of each cycle.', anOut.text);
+
+  let rejected = null;
+  try { await loadStreamer([], { status: 403, err: 'API key not valid' }).chat('q', [], {}, KEY); }
+  catch (e) { rejected = e; }
+  check('a refused key rejects instead of hanging', !!rejected && rejected.status === 403);
+
+  let safety = null;
+  try {
+    await loadStreamer([JSON.stringify({ candidates: [{ finishReason: 'SAFETY' }] })]).chat('q', [], {}, KEY);
+  } catch (e) { safety = e.code; }
+  check('a safety block is surfaced as SAFETY', safety === 'SAFETY', safety);
+
+  /* The hang: a model list that never yields a working model must terminate.
+     The first version looped forever here, re-queueing the same ids. */
+  let fetchCount = 0;
+  const ctx = {
+    window: {}, console, setTimeout, clearTimeout, TextEncoder,
+    localStorage: { getItem: () => null, setItem: () => {} },
+    fetch: () => { fetchCount++; return Promise.reject(Object.assign(new Error('404 not found'), { status: 404 })); }
+  };
+  ctx.window = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(fs2.readFileSync(path.join(SRC, 'ai.js'), 'utf8'), ctx, { filename: 'ai.js' });
+  let terminated = false;
+  try { await ctx.CL.ai.chat('q', [], {}, KEY); } catch (e) { terminated = true; }
+  check('an unusable model list terminates instead of looping forever', terminated);
+  check('and makes a bounded number of requests', fetchCount > 0 && fetchCount < 20, fetchCount);
+
+  /* The tutor's context must carry the student's real numbers. */
+  const tut = loadCL();
+  check('the tutor prompt forbids markdown and invented parts',
+    /No markdown/.test(tut.ai.TUTOR_HINT) && /Never invent/.test(tut.ai.TUTOR_HINT));
+  check('the tutor is told to answer the question first',
+    /Answer the question that was asked, first/i.test(tut.ai.TUTOR_HINT));
+}
+
 /* ------------------------------------------------------------ speed tier */
 /* Freeze the curve data the current solver produces, then assert that every
    library chart still matches it to 1e-9 relative. If a later change to
@@ -437,6 +532,7 @@ if (bridge) {
   await accountTier();
   parserTier(loadCL());
   await modelTier();
+  await tutorTier();
   console.log(fails ? '\n' + fails + ' FAILED' : '\nall pass');
   process.exit(fails ? 1 : 0);
 })();
