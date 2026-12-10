@@ -519,7 +519,14 @@ body.tutor-open .tutor-tab:hover { background: #1a2733; }
 .tutor-title b { font-size: 14px; letter-spacing: -.1px; }
 .tutor-title span { font-size: 11px; color: var(--ink-3); overflow: hidden;
   text-overflow: ellipsis; white-space: nowrap; }
-.tutor-head-btns { display: flex; gap: 6px; align-items: center; }
+.tutor-head-btns { display: flex; gap: 6px; align-items: center; flex: none; }
+/* Three buttons plus the title is tight in 430px. Trim the button padding
+   rather than let the circuit name — the useful part — ellipsis away. */
+.tutor-head-btns .btn.tiny { padding: 4px 8px; font-size: 11px; }
+@media (max-width: 460px) {
+  .tutor-head-btns .btn.tiny { padding: 4px 7px; font-size: 10.5px; }
+  .tutor-title span { font-size: 10.5px; }
+}
 /* A word beats a lone glyph here: "Close" is unambiguous, and ✕ alone was
    invisible at 11.5px next to Clear. */
 .btn.tiny.tutor-x {
