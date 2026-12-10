@@ -24,7 +24,7 @@ API = 'https://api.github.com/repos/' + REPO + '/contents/'
 ALL = ['dist/index.html', 'BUILD.md'] + [
     'src/' + n + '.js' for n in ('solver', 'netlist', 'flow', 'schematic',
                                  'three', 'plot', 'analyses', 'library', 'ai',
-                                 'store', 'auth', 'accounts', 'ui')
+                                 'store', 'auth', 'accounts', 'tutor', 'ui')
 ] + ['src/app.css', 'docs/google-sign-in.md'] + [
     'tests/' + n for n in ('nodal_audit.test.js', 'assignment1.test.js',
                            'accounts.test.js', 'browser_check.py')
