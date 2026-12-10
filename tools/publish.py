@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Publish files to GitHub with the Contents API.
+
+A fine-grained PAT cannot `git push` here ("Invalid username or token"), but
+the REST API accepts it, so every file goes up one PUT at a time, carrying the
+existing blob `sha` for updates.
+
+Usage:
+    GH_TOKEN=github_pat_xxx python3 tools/publish.py dist/index.html BUILD.md ...
+    GH_TOKEN=... python3 tools/publish.py --all          # dist + sources + tests
+
+Token is passed in the environment and never written to disk or echoed.
+"""
+import base64, json, os, sys, urllib.request, hashlib
+
+REPO = 'mallaiahk764-glitch/circuitlens'
+BRANCH = 'main'
+API = 'https://api.github.com/repos/' + REPO + '/contents/'
+
+ALL = ['dist/index.html', 'index.html', 'BUILD.md'] + [
+    'src/' + n + '.js' for n in ('solver', 'netlist', 'flow', 'schematic',
+                                 'three', 'plot', 'analyses', 'library', 'ai',
+                                 'ui')
+] + ['src/app.css'] + [
+    'tests/' + n for n in ('nodal_audit.test.js', 'assignment1.test.js',
+                           'browser_check.py')
+] + ['tools/build.py', 'tools/inline.py', 'tools/publish.py']
+
+
+def call(url, method='GET', payload=None, token=None):
+    data = None if payload is None else json.dumps(payload).encode()
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header('Accept', 'application/vnd.github+json')
+    # Classic PATs are rejected with "Bearer" by this API ("Bad credentials")
+    # and accepted with "token". Accept either kind of token transparently.
+    req.add_header('Authorization', 'token ' + token)
+    if data:
+        req.add_header('Content-Type', 'application/json')
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status, json.loads(r.read() or b'{}')
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b'{}')
+
+
+def sha_of(path):
+    """git blob sha1 of the working file, to match the API's existing sha."""
+    b = open(path, 'rb').read()
+    h = hashlib.sha1(b'blob %d\0' % len(b))
+    h.update(b)
+    return h.hexdigest()
+
+
+def remote_sha(path, token):
+    st, js = call(API + path + '?ref=' + BRANCH, token=token)
+    return js.get('sha') if st == 200 else None
+
+
+def put(path, token):
+    if not os.path.exists(path):
+        print('  skip  %-30s (no such file)' % path)
+        return True
+    local = sha_of(path)
+    cur = remote_sha(path, token)
+    if cur == local:
+        print('  same  %-30s' % path)
+        return True
+    payload = {'message': 'Update ' + os.path.basename(path),
+               'content': base64.b64encode(open(path, 'rb').read()).decode(),
+               'branch': BRANCH}
+    if cur:
+        payload['sha'] = cur
+    st, js = call(API + path, 'PUT', payload, token)
+    ok = st in (200, 201)
+    print('  %s  %-30s %s %s' % ('sent' if ok else 'FAIL', path, st,
+                                 '' if ok else js.get('message', '')))
+    return ok
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith('--')]
+    token = os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN')
+    if not token:
+        sys.exit('set GH_TOKEN to a fine-grained PAT with Contents:write')
+    files = ALL if '--all' in sys.argv or not args else args
+    ok = True
+    for f in files:
+        ok = put(f, token) and ok
+    print('published' if ok else 'FAILED')
+    return 0 if ok else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
