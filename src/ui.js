@@ -33,6 +33,9 @@
     const hash = (location.hash || '').replace('#', '');
     if (hash && CL.library.byId(hash)) loadLibrary(hash);
     else loadLibrary('divider');
+    /* Accounts start after the first circuit is painted, so the visitor is
+       never looking at an empty page while Firebase negotiates. */
+    if (CL.accounts && CL.accounts.boot) setTimeout(() => CL.accounts.boot(), 0);
   }
 
   /* --------------------------- photo intake ----------------------------- */
@@ -173,11 +176,41 @@
     if (f.size > 6 * 1024 * 1024) { toast('Image is too large — keep it under 6 MB'); return; }
     const reader = new FileReader();
     reader.onload = () => {
-      const dataUrl = reader.result;
-      showPreview(dataUrl);
-      recognise(dataUrl, '');
+      /* Shrink before it goes anywhere: a 4 MB camera photo becomes ~300 KB,
+         which uploads to the model several times faster and is still far more
+         resolution than reading a diagram needs. */
+      shrinkImage(reader.result, 1600, 0.82).then((dataUrl) => {
+        showPreview(dataUrl);
+        recognise(dataUrl, '');
+      });
     };
     reader.readAsDataURL(f);
+  }
+
+  /* Downscale a data URL to fit maxPx on its long edge. Returns the original
+     untouched if anything is unavailable (canvas missing, image broken). */
+  function shrinkImage(dataUrl, maxPx, quality) {
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        const w = img.width || 0, h = img.height || 0;
+        const largest = Math.max(w, h);
+        if (!largest || largest <= maxPx) { resolve(dataUrl); return; }
+        const k = maxPx / largest;
+        const cv = document.createElement('canvas');
+        cv.width = Math.round(w * k);
+        cv.height = Math.round(h * k);
+        const g = cv.getContext('2d');
+        if (!g) { resolve(dataUrl); return; }
+        g.imageSmoothingQuality = 'high';
+        g.drawImage(img, 0, 0, cv.width, cv.height);
+        let out = '';
+        try { out = cv.toDataURL('image/jpeg', quality); } catch (e) { out = ''; }
+        resolve(out || dataUrl);
+      };
+      img.onerror = () => resolve(dataUrl);
+      img.src = dataUrl;
+    });
   }
 
   /* Preview keeps two ways out: remove the photo, or swap it for another.
@@ -221,14 +254,18 @@
       offlineFallback(hint);
       return;
     }
-    status('Reading the diagram with ' + CL.ai.providerName(CL.ai.providerOf(State.key)) + '…');
+    const beat = heartbeat('Reading the diagram with ' +
+      CL.ai.providerName(CL.ai.providerOf(State.key)));
     setBusy(true);
     try {
       const j = await CL.ai.read(dataUrl, hint, State.key);
+      beat.stop();
       adoptCircuit(j.circuit, j.title, j.topic, j.explanation, 'read from your photo');
-      status('Recognised: ' + j.title, 'ok');
+      status('Recognised ' + j.title + ' — ' + j.circuit.components.length +
+        ' parts in ' + elapsed().toFixed(1) + ' s', 'ok');
       toast('Built ' + j.circuit.components.length + ' parts — scroll down to simulate');
     } catch (e) {
+      beat.stop();
       const msg = String(e.message || e);
       const tried = (e && e.tried) || [];
       if (/401|403|API key|API_KEY|invalid|PERMISSION_DENIED|SERVICE_DISABLED|not enabled/i.test(msg)) {
@@ -257,13 +294,15 @@
       openKeyRow();
       return;
     }
-    status('Asking ' + CL.ai.providerName(CL.ai.providerOf(State.key)) + ' to build it…');
+    const beat = heartbeat('Asking ' + CL.ai.providerName(CL.ai.providerOf(State.key)) + ' to build it');
     setBusy(true);
     try {
       const j = await CL.ai.generate(text, State.key);
+      beat.stop();
       adoptCircuit(j.circuit, j.title, j.topic, j.explanation, 'built from your description');
-      status('Built: ' + j.title + ' (' + j.circuit.components.length + ' parts)', 'ok');
+      status('Built ' + j.title + ' (' + j.circuit.components.length + ' parts) in ' + elapsed().toFixed(1) + ' s', 'ok');
     } catch (e) {
+      beat.stop();
       status('AI could not build that: ' + e.message, 'warn');
       toast('Pick a circuit from the library below');
     } finally {
@@ -305,17 +344,42 @@
     State.cam = { yaw: 0.55, pitch: 0.72, dist: 520, focal: 2.2, panX: 0, panY: 0 };
     history.replaceState(null, '', '#' + (CL.library.byId(circuit.id) ? circuit.id : slug(title)));
 
-    drawSchematic();
-    drawReadings();
-    drawCharts();
-    drawExplanation();
-    drawTable();
-    refresh3D(true);
+    /* Paint in the order a student reads: title and schematic appear at once,
+       then the solver-backed panes and the curves on the next frame. Waiting
+       for every pane before showing anything made the page look frozen for the
+       length of the slowest chart. */
     $('#result').classList.add('has');
-    drawCorrector();
     $('#resultTitle').textContent = State.title;
     $('#resultTopic').textContent = (State.topic ? State.topic + ' · ' : '') + (source || '');
     document.body.classList.add('has-result');
+    drawSchematic();
+
+    const rest = () => {
+      drawReadings();
+      drawExplanation();
+      drawTable();
+      refresh3D(true);
+      drawCorrector();
+      /* Charts last: a transfer sweep is the one pane that costs real time. */
+      requestAnimationFrame(() => { drawCharts(); });
+    };
+    requestAnimationFrame(rest);
+
+    /* Every circuit that reaches the screen is remembered — that is what makes
+       a repeat visit instant. Silent for built-in library entries. */
+    autoSave(circuit, title, topic, explanation, source);
+  }
+
+  /* Persistence hook. Kept out of adoptCircuit's callers so there is exactly
+     one write path, and the photo's thumbnail travels with the record. */
+  function autoSave(circuit, title, topic, explanation, source) {
+    if (!CL.accounts || !CL.accounts.saveCircuit) return;
+    const fromLibrary = (source || '').indexOf('library') >= 0;
+    CL.accounts.saveCircuit({
+      circuit, title, topic, explanation, source,
+      image: source === 'read from your photo' ? State.photoUrl : ''
+    }, { silent: fromLibrary });
+    if (CL.accounts.renderLibraryChips) CL.accounts.renderLibraryChips();
   }
 
   function slug(s) {
@@ -896,6 +960,27 @@
     if (p >= 1e-3) return (p * 1e3).toFixed(1) + ' mW';
     return (p * 1e6).toFixed(0) + ' µW';
   }
+  /* A model call can take ten seconds. A frozen sentence reads as a hang, so
+     every wait shows the phase and a running clock; students would rather see
+     "6s · still reading" than nothing. */
+  let beatTimer = null, beatStart = 0;
+  function heartbeat(msg) {
+    stopHeartbeat();
+    const t0 = Date.now();
+    beatStart = t0;
+    const tick = () => {
+      const s = (Date.now() - t0) / 1000;
+      status(msg + ' · ' + (s < 10 ? s.toFixed(1) : Math.round(s)) + 's', '');
+    };
+    tick();
+    beatTimer = setInterval(tick, 250);
+    return { start: t0, stop: stopHeartbeat };
+  }
+  function stopHeartbeat() {
+    if (beatTimer) { clearInterval(beatTimer); beatTimer = null; }
+  }
+  function elapsed() { return beatStart ? ((Date.now() - beatStart) / 1000) : 0; }
+
   function status(msg, kind) {
     const el = $('#status');
     if (!el) return;
@@ -947,7 +1032,13 @@
     return 'ok';
   }
 
-  CL.ui = { boot, downloadSvgAsPng, State, adopt: adoptForTest };
+  CL.ui = { boot, downloadSvgAsPng, State, adopt: adoptForTest,
+    shrinkImage, heartbeat, stopHeartbeat,
+    /* Open a record straight from the saved store (accounts.openSaved). */
+    loadSaved(rec) {
+      if (!rec || !rec.circuit) return;
+      adoptCircuit(rec.circuit, rec.title, rec.topic, rec.explanation, rec.source || 'from your saved circuits');
+    } };
   window.__adopt = (c,t,tp,e) => adoptCircuit(c,t,tp,e,'recognised from your photo');
 
   /* library rail */
