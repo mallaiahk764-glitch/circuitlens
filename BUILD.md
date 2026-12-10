@@ -348,3 +348,70 @@ Crossings are now a permanent browser check, measured on the runs that were
 actually drawn rather than on a recomputation of what should have been drawn:
 the first version of that test reported zero while the board had seven, because
 it re-derived the paths instead of reading `scene.runs`.
+
+
+## The board was drawn by code that never ran
+
+Two reports, "electrons are not following the copper" and "connections are
+undisciplined, rough", turned out to share one root cause, and it was not in the
+router at all.
+
+`layoutNet` threw a `ReferenceError` on every circuit containing a transistor or
+an op-amp. `chooseLayout` caught it and fell back to the legacy ladder layout,
+which understands only two-terminal parts: `if (c.type === 'bjt' || c.type ===
+'opamp') continue;`. So on ce-amp the transistor was never placed, its collector
+and base nets ended at no copper, and the circuit on the board was a supply and
+two resistors into nowhere. On inv-amp the op-amp was simply absent. The throw
+was a temporal-dead-zone error — my new placement code read `W`/`Hh` before
+their `const` declarations later in the function.
+
+**The fix** is to place multi-terminal devices for real. `TERMINALS` lists each
+type's pins, `terminalsOf` resolves them through the same aliases the solver
+accepts, and a placement pass drops each device near the centroid of its
+terminals, spiralling out of the way of existing bodies. Each terminal gets its
+own point on the body, so the copper router and the electron layer need no
+special case: a transistor is three pins like a resistor is two.
+
+### Electrons walk the metal or they do not move
+
+`copperBetween` used to *recompute* a path (an L-bend through the net node)
+while the copper layer drew something else. As the router changed, the two
+drifted apart and the dots walked through empty laminate — visible as a ring of
+dots floating in the green with no trace under them. The router now records each
+lead's polyline as it lays the copper, and the dot layer replays those points and
+nothing else. There is no second opinion about where the metal is. Measured
+worst-case distance from a sampled dot to the nearest drawn run: **0.0 px on all
+nine library circuits.**
+
+### A net is a spanning tree, not a star
+
+Every earlier version routed each pin to one "net node". That node is the
+schematic's label anchor and can sit far from the parts: the divider's `vout`
+anchor is at (61,-135) while the pins it joins are at (18,18) and (40,-18), 150
+units away. Routing to it drew long diagonals sweeping empty laminate to a point
+with nothing on it. A net only has to connect all its pins, so each net is now a
+minimum spanning tree over its own pins — shortest total copper, every trace
+local, no phantom node. Pins that three leads share get a junction pad; nothing
+else does.
+
+### 45 degrees, and a dogleg when that is not enough
+
+Real copper runs at 0, 45 and 90 degrees. Each lead tries those shapes in order
+of preference and takes the one that crosses the fewest other nets' runs. When no
+simple shape is clear it tries a dogleg waypoint off the direct line — that is
+what finally cleared the ce-amp collector-to-RC edge, which has to cross the
+supply rail. Because each lead scores against copper already placed, the drawing
+ORDER matters; the router lays the board out for several deterministic orderings
+(rotations of the net list) and keeps the best. Zero crossings, all nine
+circuits.
+
+### Three bugs that all looked like "a broken connection"
+
+A stray 7.2-radius junction pad sat on the `ninv` label anchor at (0,-135), 158
+units from the three pins it claimed to join — a copper disc on bare laminate
+with nothing touching it. The `uf.find(c.from)` call for a transistor (which has
+`pins`, not `from`) returned a net that does not exist, putting another pad at
+the board origin. And the ce-amp transistor's placement walked off the right edge
+in a +26,+26 loop with no bound, leaving an emitter pin past the last trace. All
+three read to a student as "a connection that goes nowhere", which is the worst
+thing a drawing of a circuit can say.
