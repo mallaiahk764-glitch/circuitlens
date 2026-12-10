@@ -39,11 +39,30 @@
     cfg: CONFIG,
     ready: false,
     configured: false,
+    local: true,         /* on-site email+password accounts always available */
     user: null,          /* { uid, email, name, photo, admin } */
     guest: true,         /* true until a real account (or explicit guest) */
     mode: 'unknown',     /* 'unknown' | 'signed-in' | 'guest' | 'offline' */
     error: ''
   };
+
+  /* Local state changes (register / sign in / sign out / guest) have no
+     Firebase watcher behind them, so the UI must be told explicitly. One
+     registry, one notify() call from every mutation. */
+  const listeners = [];
+  function onChange(fn) {
+    if (typeof fn === 'function' && listeners.indexOf(fn) < 0) listeners.push(fn);
+    return function off() {
+      const i = listeners.indexOf(fn);
+      if (i >= 0) listeners.splice(i, 1);
+    };
+  }
+  function notify() {
+    const st = Auth.state();
+    for (const fn of listeners.slice()) {
+      try { fn(st); } catch (e) { /* one bad listener must not stop the rest */ }
+    }
+  }
 
   function setConfig(cfg) {
     Object.keys(CONFIG).forEach((k) => { if (cfg && cfg[k] !== undefined) CONFIG[k] = cfg[k]; });
@@ -109,8 +128,11 @@
      either "here is the user" or "nobody", and never rejects. */
   function watch(onChange) {
     if (!Auth.configured) {
+      /* No Firebase: resume a local password session if this device has one,
+         otherwise the visitor is a guest. Either way the page is usable. */
+      const back = resumeLocal();
       Auth.ready = true;
-      Auth.mode = 'offline';
+      if (!back) { Auth.mode = 'guest'; }
       onChange && onChange(Auth.state());
       return Promise.resolve(Auth.state());
     }
@@ -159,12 +181,17 @@
     });
   }
 
+  function clearLocalSession() {
+    try { localStorage.removeItem(SESSION_KEY); } catch (e) {}
+  }
+
   function signOut() {
-    if (!Auth.configured) { continueAsGuest(); return Promise.resolve(Auth.state()); }
+    clearLocalSession();
+    if (!Auth.configured) { continueAsGuest(); notify(); return Promise.resolve(Auth.state()); }
     return whenSdk()
       .then((sdk) => sdk.auth.signOut())
-      .then(() => { continueAsGuest(); return Auth.state(); })
-      .catch(() => { continueAsGuest(); return Auth.state(); });
+      .then(() => { clearLocalSession(); continueAsGuest(); return Auth.state(); })
+      .catch(() => { clearLocalSession(); continueAsGuest(); return Auth.state(); });
   }
 
   /* "Just exploring" — no account, no popup, no nag. */
@@ -173,6 +200,7 @@
     Auth.guest = true;
     Auth.mode = 'guest';
     try { localStorage.setItem('cl_guest', '1'); } catch (e) {}
+    notify();
     return Auth.state();
   }
 
@@ -182,6 +210,7 @@
     return {
       ready: Auth.ready,
       configured: Auth.configured,
+      local: Auth.local,
       mode: Auth.mode,
       user: Auth.user,
       guest: Auth.guest,
@@ -189,6 +218,184 @@
       canSave: !!(Auth.user && Auth.user.uid),
       isAdmin: !!(Auth.user && Auth.user.admin)
     };
+  }
+
+  /* --------------------------------------------------- local accounts ---- */
+  /* On-site email + password accounts. These work with no Firebase project at
+     all, which is the point: the site must let its owner sign in on day one.
+     Accounts and their salt/hash live in this browser's localStorage; the
+     password itself is never stored, only salt + SHA-256(salt + password),
+     and a session token survives a reload.
+     When Firebase is configured later, a local account can be linked to it
+     without the student losing their saved circuits (same email key). */
+  const ACCT_KEY = 'cl_accounts_v1';
+  const SESSION_KEY = 'cl_session_v1';
+  const ITERATIONS = 1;
+
+  function readAccounts() {
+    try {
+      const a = JSON.parse(localStorage.getItem(ACCT_KEY) || '[]');
+      return Array.isArray(a) ? a.filter((x) => x && x.email && x.hash) : [];
+    } catch (e) { return []; }
+  }
+
+  function writeAccounts(list) {
+    try { localStorage.setItem(ACCT_KEY, JSON.stringify(list)); return true; }
+    catch (e) { return false; }
+  }
+
+  function randomSalt() {
+    const a = new Uint8Array(16);
+    if (typeof crypto !== 'undefined' && crypto.getRandomValues) crypto.getRandomValues(a);
+    else for (let i = 0; i < a.length; i++) a[i] = Math.floor(Math.random() * 256);
+    let out = '';
+    for (let i = 0; i < a.length; i++) out += ('0' + a[i].toString(16)).slice(-2);
+    return out;
+  }
+
+  const te = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+  /* SHA-256 via WebCrypto. Fallback below keeps node tests and very old
+     browsers working; it is only ever reached when subtle is missing. */
+  function hashPassword(password, salt) {
+    const input = salt + ':' + password;
+    if (typeof crypto !== 'undefined' && crypto.subtle && te) {
+      return crypto.subtle.digest('SHA-256', te.encode(input)).then((buf) => {
+        const b = new Uint8Array(buf);
+        let out = '';
+        for (let i = 0; i < b.length; i++) out += ('0' + b[i].toString(16)).slice(-2);
+        return out;
+      });
+    }
+    /* Tiny non-cryptographic fallback so registration cannot hard-fail in an
+       environment without WebCrypto. Never used by a browser that has it. */
+    let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+    for (let i = 0; i < input.length; i++) {
+      const c = input.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 2654435761);
+      h2 = Math.imul(h2 ^ c, 1597334677);
+    }
+    h1 = (h1 ^ (h1 >>> 16)) >>> 0;
+    h2 = (h2 ^ (h2 >>> 13)) >>> 0;
+    return Promise.resolve(('00000000' + h1.toString(16)).slice(-8) +
+      ('00000000' + h2.toString(16)).slice(-8));
+  }
+
+  function normEmail(e) { return String(e || '').trim().toLowerCase(); }
+
+  function validEmail(e) {
+    return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(String(e || '').trim());
+  }
+
+  /* One message for both "no such account" and "wrong password": telling a
+     stranger which of the two it was hands them a list of valid emails. */
+  function badCreds() {
+    const e = new Error('That email and password do not match an account here.');
+    e.code = 'auth/bad-credentials';
+    return e;
+  }
+
+  function localShape(acct) {
+    return {
+      uid: 'local:' + acct.email,
+      email: acct.email,
+      name: acct.name || acct.email.split('@')[0],
+      photo: '',
+      admin: isAdmin({ email: acct.email, admin: false }),
+      local: true
+    };
+  }
+
+  function startSession(acct) {
+    Auth.user = localShape(acct);
+    Auth.guest = false;
+    Auth.mode = 'signed-in';
+    Auth.ready = true;
+    try { localStorage.setItem(SESSION_KEY, acct.email); } catch (e) {}
+    notify();
+    return Auth.user;
+  }
+
+  function register(email, password, name) {
+    const em = normEmail(email);
+    if (!validEmail(em)) return Promise.reject(new Error('Enter a real email address, e.g. you@gmail.com'));
+    if (String(password || '').length < 8) {
+      return Promise.reject(new Error('Use at least 8 characters for the password'));
+    }
+    const list = readAccounts();
+    if (list.some((a) => a.email === em)) {
+      const e = new Error('An account with that email already exists here. Sign in instead.');
+      e.code = 'auth/email-in-use';
+      return Promise.reject(e);
+    }
+    const salt = randomSalt();
+    return hashPassword(password, salt).then((hash) => {
+      const acct = {
+        email: em,
+        name: String(name || '').trim().slice(0, 60) || em.split('@')[0],
+        salt: salt,
+        hash: hash,
+        createdAt: Date.now(),
+        lastSeen: Date.now()
+      };
+      list.push(acct);
+      if (!writeAccounts(list)) throw new Error('This browser refused to store the account (storage full or blocked)');
+      return startSession(acct);
+    });
+  }
+
+  function signInLocal(email, password) {
+    const em = normEmail(email);
+    const acct = readAccounts().find((a) => a.email === em);
+    if (!acct) return Promise.reject(badCreds());
+    return hashPassword(password, acct.salt).then((hash) => {
+      if (hash !== acct.hash) throw badCreds();
+      const list = readAccounts();
+      const row = list.find((a) => a.email === em);
+      if (row) { row.lastSeen = Date.now(); writeAccounts(list); }
+      return startSession(acct);
+    });
+  }
+
+  /* Replace the password of an existing local account. Used by the admin to
+     recover a forgotten password and by a user to change their own. */
+  function changePassword(email, newPassword) {
+    const em = normEmail(email);
+    if (String(newPassword || '').length < 8) {
+      return Promise.reject(new Error('Use at least 8 characters for the new password'));
+    }
+    const list = readAccounts();
+    const acct = list.find((a) => a.email === em);
+    if (!acct) return Promise.reject(new Error('No local account with that email on this device'));
+    const salt = randomSalt();
+    return hashPassword(newPassword, salt).then((hash) => {
+      acct.salt = salt;
+      acct.hash = hash;
+      writeAccounts(list);
+      return true;
+    });
+  }
+
+  function localAccounts() {
+    return readAccounts().map((a) => ({
+      email: a.email, name: a.name, createdAt: a.createdAt, lastSeen: a.lastSeen,
+      admin: isAdmin({ email: a.email, admin: false })
+    }));
+  }
+
+  /* Called at boot: restore a session token if one exists. With Firebase
+     configured, Firebase's own watcher decides instead. */
+  function resumeLocal() {
+    let em = '';
+    try { em = localStorage.getItem(SESSION_KEY) || ''; } catch (e) {}
+    if (!em) return null;
+    const acct = readAccounts().find((a) => a.email === em);
+    if (!acct) return null;
+    return startSession(acct);
+  }
+
+  function hasLocalSession() {
+    try { return !!localStorage.getItem(SESSION_KEY); } catch (e) { return false; }
   }
 
   /* ------------------------------------------------------------------- db */
@@ -228,7 +435,11 @@
 
   CL.auth = {
     Auth, state, setConfig, watch, signInGoogle, signOut, continueAsGuest,
+    onChange, notify,
     wasGuest, isAdmin, cloudDriver, ADMIN_EMAILS,
+    /* local password accounts */
+    register, signInLocal, changePassword, localAccounts, resumeLocal,
+    hasLocalSession, validEmail, normEmail,
     CONFIG
   };
 })();
