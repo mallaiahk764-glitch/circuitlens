@@ -712,24 +712,41 @@
     }
   }
 
+  /* An ideal op-amp with output rails. One row per op-amp, one unknown (the
+     current it pushes out), and the row says exactly one thing:
+         V(out) - A*(V(in+) - V(in-)) = 0
+     It is a voltage-controlled VOLTAGE source. The previous version also wrote
+     A*(vp-vm) into the right-hand side, so the same gain was counted twice:
+     with the library's gain of 1e6 a 0.2 V input demanded 400 kV, the clamp
+     caught it, the linearisation then switched itself off, and the row
+     degenerated to "V(out) = whatever it already was". Every current in the
+     inverting amplifier solved to ~1e-19 A, which is why that circuit drew no
+     electrons at all. Never mix a solved value into B and its dependence into
+     G for the same device — pick one form. */
   function stampOpamp(G, B, c, x, N) {
     const p = N(pinOf(c, 'in+')), m = N(pinOf(c, 'in-')),
       o = N(pinOf(c, 'out')), k = c._br;
     const A = num(c.gain, 1e5);
     const vcc = num(c.vcc, num(c.rail, 15)), vee = -Math.abs(num(c.vee, num(c.rail, 15)));
-    const vp = x[p] || 0, vm = x[m] || 0;
-    // output with rail clamp (smooth-ish)
-    const vo = Math.max(vee + 0.1, Math.min(vcc - 0.1, A * (vp - vm)));
-    // treat as VS with value vo, linearised wrt inputs: dvo/dvp = A (if unclamped)
-    const sat = Math.abs(A * (vp - vm)) > Math.abs(vcc);
-    const g = sat ? 0 : A;
-    // KCL at out: current k flows into out node
+
+    /* KCL: the branch current k is the current the output sources into `out`. */
     if (o > 0) { G[o][k] += 1; G[k][o] += 1; }
-    // voltage source between out and gnd
-    B[k] += vo;
-    // dependence on inputs (as a VCVS): V(out) - A*(V+ - V-) = 0
-    if (p > 0) G[k][p] -= g;
-    if (m > 0) G[k][m] += g;
+
+    /* Linear region: V(out) - A*(V+ - V-) = 0. */
+    const vp = x[p] || 0, vm = x[m] || 0;
+    const want = A * (vp - vm);
+    const headroom = vcc - 0.1, floor = vee + 0.1;
+    const clamped = want > headroom || want < floor;
+
+    if (!clamped) {
+      if (p > 0) G[k][p] -= A;
+      if (m > 0) G[k][m] += A;
+      return;
+    }
+
+    /* Saturated: the output is a fixed rail voltage, so the row becomes
+       V(out) = rail and carries no input dependence. */
+    B[k] += want > headroom ? headroom : floor;
   }
 
   /* extract results from solution vector */
