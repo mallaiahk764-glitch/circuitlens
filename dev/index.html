@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>CircuitLens — photograph a circuit, watch it work</title>
+<meta name="description" content="Upload a photo of a circuit diagram from your textbook. It is rebuilt as a schematic and a 3D board, simulated, and explained with the characteristic curves drawn from the simulation.">
+<meta name="theme-color" content="#080c12">
+<meta property="og:title" content="CircuitLens — photograph a circuit, watch it work">
+<meta property="og:description" content="Photo in, working circuit out: schematic, 3D simulation, characteristic curves and a plain-language explanation.">
+<meta property="og:type" content="website">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230d3b4d'/%3E%3Cpath d='M6 16h5l2-5 3 10 2-5h8' fill='none' stroke='%234cc9f0' stroke-width='2.2' stroke-linejoin='round' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/src/app.css">
+</head>
+<body>
+<div class="wrap">
+
+  <header class="top">
+    <div class="logo" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="#8fe6ff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M2 12h4l2-5 3 10 2.5-7 2 5H22"/>
+      </svg>
+    </div>
+    <div class="brand">
+      <b>CircuitLens</b>
+      <span>photograph a circuit &middot; see it run &middot; understand it</span>
+    </div>
+    <div class="top-right">
+      <button class="btn tiny" id="keyBtnToggle" title="Add your own AI key">Use my key</button>
+    </div>
+  </header>
+
+  <section class="intake">
+    <div id="dropzone" tabindex="0" role="button" aria-label="Upload a photo of a circuit diagram">
+      <div id="dropzone-inner">
+        <div class="dz-icon">
+          <svg width="38" height="38" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 7h3l1.5-2h7L17 7h3a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1Z"/>
+            <circle cx="12" cy="13" r="3.4"/>
+          </svg>
+        </div>
+        <b>Photograph the textbook page</b>
+        <p>Tap to choose a photo, or drag one here.<br>Circuit diagrams, worked examples, figures — all fine.</p>
+        <span class="kbd">Ctrl / ⌘ + V to paste a screenshot</span>
+      </div>
+      <div id="preview"></div>
+    </div>
+
+    <div class="card ask">
+      <label for="describe">Or describe it</label>
+      <div class="ask-row">
+        <input type="text" id="describe" placeholder="e.g. half wave rectifier, zener regulator, common emitter amplifier">
+        <button class="btn primary" id="readBtn">Find</button>
+      </div>
+      <div class="status" id="status">Ready.</div>
+      <div class="keyrow" id="keyrow" hidden>
+        <input type="password" id="keyInput" placeholder="Gemini / OpenAI / Claude API key (stays in this browser)">
+        <button class="btn tiny" id="keyBtn">Save</button>
+        <button class="btn tiny" id="keyTest" title="Send one tiny test request with this key">Test</button>
+      </div>
+      <div class="hint" style="font-size:11px;color:var(--ink-3)">
+        Without an API key the built-in library below still works fully — every circuit is really simulated.
+      </div>
+    </div>
+  </section>
+
+  <div class="library" id="library" aria-label="Built-in circuits"></div>
+
+  <section id="result">
+    <div class="result-head">
+      <div>
+        <div id="resultTitle">—</div>
+        <div id="resultTopic"></div>
+      </div>
+    </div>
+
+    <div class="stage">
+      <div class="card pane">
+        <div class="pane-head">
+          <h3>Schematic</h3>
+          <span class="sub">what the book drew</span>
+        </div>
+        <div class="pane-body"><div id="schematic"></div></div>
+        <div id="readings"></div>
+      </div>
+
+      <div class="card pane">
+        <div class="pane-head">
+          <h3>3D board</h3>
+          <span class="sub">same circuit, built</span>
+          <div class="cam-bar">
+            <button class="btn tiny on" id="spinBtn" data-cam="spin">Spin</button>
+            <button class="btn tiny" data-cam="top">Top</button>
+            <button class="btn tiny" data-cam="front">Front</button>
+            <button class="btn tiny" data-cam="reset">Reset</button>
+          </div>
+        </div>
+        <div class="pane-body"><svg id="view3d" viewBox="0 0 640 460" preserveAspectRatio="xMidYMid meet"></svg></div>
+        <div id="flowLegend" class="flow-legend" hidden>
+          <span class="fl-dot"></span> electron flow (from − to +)
+          <span class="fl-sep">·</span>
+          <span id="flowInfo" class="fl-info">currents solved from your values</span>
+        </div>
+        <div id="waveform"></div>
+        <div class="simbar">
+          <div class="seg">
+            <button data-wave="dc" class="on">DC</button>
+            <button data-wave="sine">Sine</button>
+            <button data-wave="square">Square</button>
+          </div>
+          <div class="slider">f <input type="range" id="freq" min="0.5" max="4" step="0.02" value="1.7">
+            <output id="freqOut">50 Hz</output></div>
+          <div class="slider">× <input type="range" id="amp" min="0.2" max="2" step="0.05" value="1">
+            <output id="ampOut">1.00×</output></div>
+          <button class="btn tiny" id="playBtn">❚❚ Pause</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card corrector" id="corrector"></div>
+
+    <div class="charts" id="charts"></div>
+
+    <div class="cols">
+      <div class="card" style="overflow:hidden">
+        <div class="pane-head">
+          <h3>How it works</h3>
+          <span class="sub" id="explainSrc">step by step</span>
+          <button class="btn tiny" id="deepBtn" title="Ask the AI to explain this exact circuit">Explain deeper</button>
+        </div>
+        <div id="explain"></div>
+      </div>
+      <div class="card" style="overflow:hidden">
+        <div class="pane-head"><h3>Every part</h3><span class="sub">solver output</span></div>
+        <div class="tbl-wrap"><table id="table"></table></div>
+      </div>
+    </div>
+  </section>
+
+  <footer class="foot">
+    Every curve and reading on this page is computed by a circuit solver running in your browser —
+    not drawn by hand. Node voltages are solved from the actual component values.
+  </footer>
+</div>
+
+<div id="toast" role="status" aria-live="polite"></div>
+<input type="file" id="file" accept="image/*" hidden>
+
+<script src="/src/solver.js"></script>
+<script src="/src/netlist.js"></script>
+<script src="/src/flow.js"></script>
+<script src="/src/schematic.js"></script>
+<script src="/src/three.js"></script>
+<script src="/src/plot.js"></script>
+<script src="/src/analyses.js"></script>
+<script src="/src/library.js"></script>
+<script src="/src/ai.js"></script>
+<script src="/src/ui.js"></script>
+<script>
+  // "Use my key" toggle
+  document.getElementById('keyBtnToggle').addEventListener('click', function () {
+    var row = document.getElementById('keyrow');
+    row.hidden = !row.hidden;
+    if (!row.hidden) document.getElementById('keyInput').focus();
+  });
+</script>
+</body>
+</html>
