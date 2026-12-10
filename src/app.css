@@ -52,7 +52,16 @@ header.top { display: flex; align-items: center; gap: 14px; margin-bottom: 22px;
 .brand { display: flex; flex-direction: column; }
 .brand b { font-size: 17px; letter-spacing: -.2px; }
 .brand span { font-size: 12px; color: var(--ink-3); letter-spacing: .3px; }
-.top-right { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+.top-right { margin-left: auto; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
+/* On a phone the header used to stay one row and push the account button to
+   x=470 on a 390px screen, which made the whole page scroll sideways by 80px
+   and put fixed elements (like the tutor handle) past the visible edge. */
+@media (max-width: 720px) {
+  .wrap { padding: 16px 14px 90px; }
+  header.top { flex-wrap: wrap; row-gap: 10px; }
+  header.top .brand span { display: none; }
+  .top-right { margin-left: 0; width: 100%; justify-content: flex-start; }
+}
 
 /* ------------------------------- cards -------------------------------- */
 .card {
@@ -464,30 +473,33 @@ td.small { font-size: 11.5px; color: var(--ink-3); }
 .admin-fine { font-size: 11.5px !important; color: var(--ink-3) !important; margin-top: 6px !important; }
 
 /* ================================ tutor ================================ */
-.tutor-fab {
-  position: fixed; right: 20px; bottom: 22px; z-index: 70; width: 52px; height: 52px;
-  /* When the drawer is open the button slides to the drawer's header: parked
-     over the send button it silently ate every click (found by a real click
-     test, not by looking at a screenshot). */
-  border-radius: 50%; border: 1px solid #2b9dc4; cursor: pointer;
-  background: linear-gradient(160deg, #1c7fa1, #0f4a5f); color: #d8f6ff;
-  display: grid; place-items: center; box-shadow: 0 10px 28px rgba(0,0,0,.45), 0 0 0 0 rgba(76,201,240,.5);
-  transition: transform .16s, box-shadow .16s, background .16s;
+/* The sidebar handle. Closed it is a labelled tab on the right edge; open it
+   slides out with the drawer and still says Close, so the way out is always
+   the same place. It used to be a round FAB whose open state parked exactly
+   on top of the header's close button (same pixel, higher z-index), which
+   hid the X behind a chat glyph. Never park one control on another. */
+.tutor-tab {
+  position: fixed; right: 0; top: 96px; z-index: 70; min-width: 46px;
+  display: flex; align-items: center; gap: 6px; padding: 12px 10px;
+  border: 1px solid #2b9dc4; border-right: 0; border-radius: 12px 0 0 12px; cursor: pointer;
+  background: linear-gradient(180deg, #1c7fa1, #0f4a5f); color: #eafaff;
+  font: inherit; font-size: 12px; font-weight: 600; letter-spacing: .02em;
+  box-shadow: -8px 0 24px rgba(0,0,0,.4);
+  transition: transform .26s cubic-bezier(.22,.7,.3,1), background .16s;
 }
-.tutor-fab:hover { transform: translateY(-2px); background: linear-gradient(160deg, #2292b8, #135c75); }
-.tutor-fab.active {
-  background: linear-gradient(160deg, #12303f, #0e2029); border-color: #2b4152;
-  color: #93aabb;
-  bottom: auto; top: 10px; right: 12px; width: 34px; height: 34px; z-index: 71;
-  box-shadow: none;
-}
-.tutor-fab.active svg { width: 15px; height: 15px; }
-.tutor-fab.active:hover { transform: none; }
-.tutor-fab .tutor-fab-dot {
-  position: absolute; top: 3px; right: 3px; width: 11px; height: 11px; border-radius: 50%;
+.tutor-tab:hover { background: linear-gradient(180deg, #2292b8, #135c75); }
+.tutor-tab .tutor-tab-in { display: none; align-items: center; gap: 6px; }
+.tutor-tab .tutor-tab-in.chat { display: flex; }
+body.tutor-open .tutor-tab { transform: translateX(-430px); border-color: var(--line); border-right: 1px solid var(--line); border-radius: 12px 0 0 12px; }
+body.tutor-open .tutor-tab .tutor-tab-in.chat { display: none; }
+body.tutor-open .tutor-tab .tutor-tab-in.x { display: flex; }
+body.tutor-open .tutor-tab { background: #131d27; color: var(--ink); }
+body.tutor-open .tutor-tab:hover { background: #1a2733; }
+.tutor-tab .tutor-fab-dot {
+  position: absolute; top: 6px; right: 8px; width: 9px; height: 9px; border-radius: 50%;
   background: var(--amber); border: 2px solid #0b1119;
 }
-.tutor-fab .tutor-fab-dot[hidden] { display: none; }
+.tutor-tab .tutor-fab-dot[hidden] { display: none; }
 
 .tutor-drawer {
   position: fixed; right: 0; top: 0; bottom: 0; width: min(430px, 100vw); z-index: 69;
@@ -507,7 +519,15 @@ td.small { font-size: 11.5px; color: var(--ink-3); }
 .tutor-title b { font-size: 14px; letter-spacing: -.1px; }
 .tutor-title span { font-size: 11px; color: var(--ink-3); overflow: hidden;
   text-overflow: ellipsis; white-space: nowrap; }
-.tutor-head-btns { display: flex; gap: 6px; }
+.tutor-head-btns { display: flex; gap: 6px; align-items: center; }
+/* A word beats a lone glyph here: "Close" is unambiguous, and ✕ alone was
+   invisible at 11.5px next to Clear. */
+.btn.tiny.tutor-x {
+  display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px;
+  border-color: #2b4152; color: var(--ink-2);
+}
+.btn.tiny.tutor-x:hover { border-color: #46606f; color: var(--ink); background: #1a2733; }
+.btn.tiny.tutor-x svg { flex: none; }
 
 .tutor-key { display: flex; gap: 6px; padding: 10px 14px; border-bottom: 1px solid var(--line-soft); }
 .tutor-key[hidden] { display: none; }
@@ -588,7 +608,10 @@ td.small { font-size: 11.5px; color: var(--ink-3); }
 }
 @media (max-width: 640px) {
   .tutor-drawer { width: 100vw; }
-  .tutor-fab { right: 14px; bottom: 14px; width: 48px; height: 48px; }
+  /* Full-width drawer: there is no "beside", so hide the handle and lean on
+     the header's Close button (the drawer covers the tab regardless). */
+  .tutor-tab { top: auto; bottom: 84px; }
+  body.tutor-open .tutor-tab { display: none; }
 }
 
 /* per-reading "ask about this" — the card is a column, so the chip is
