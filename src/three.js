@@ -373,20 +373,32 @@
       // pads under this device's own two terminals; the wiring itself is
       // routed once per NODE below, so parts really share a net
       {
-        const nodeA = layout && layout.net && layout.net.uf ? layout.net.uf.find(c.from) : null;
-        const nodeB = layout && layout.net && layout.net.uf ? layout.net.uf.find(c.to) : null;
+        /* A transistor has no `from`/`to`: it has `pins`. Asking the union-find
+           for `uf.find(undefined)` returned a real net name for a net that does
+           not exist, and the pad pair landed at the board origin — a stray
+           copper disc in the bottom-left corner of every transistor and op-amp
+           board with nothing attached to it. Give multi-terminal parts their
+           terminals instead, and give them no pads from this pass at all: the
+           copper layer already puts a pad on every terminal it draws. */
+        const isMulti = (c.type === 'bjt' || c.type === 'opamp');
+        const nodeA = (!isMulti && layout && layout.net && layout.net.uf && c.from != null)
+          ? layout.net.uf.find(c.from) : null;
+        const nodeB = (!isMulti && layout && layout.net && layout.net.uf && c.to != null)
+          ? layout.net.uf.find(c.to) : null;
         const yTrace = -H / 2 + 0.7;
         /* Key by the part's OWN drawn endpoints, not only by the contracted
            net name. An ideal source makes its two terminals one electrical
            node, so several parts share a contracted key — the last one to be
            drawn then wins and every other part's lead collapses onto a single
            point, which is why the source bodies vanished from the board. */
-        nodeAt[c.from] = A;
-        nodeAt[c.to] = B;
+        if (!isMulti) {
+          nodeAt[c.from] = A;
+          nodeAt[c.to] = B;
+          padList.push(...pad(A[0], A[2], 5.6, yTrace, '#dfc27a'));
+          padList.push(...pad(B[0], B[2], 5.6, yTrace, '#dfc27a'));
+        }
         if (nodeA && !nodeAt[nodeA]) nodeAt[nodeA] = A;
         if (nodeB && !nodeAt[nodeB]) nodeAt[nodeB] = B;
-        padList.push(...pad(A[0], A[2], 5.6, yTrace, '#dfc27a'));
-        padList.push(...pad(B[0], B[2], 5.6, yTrace, '#dfc27a'));
       }
       // animate current through this device
       if (cur > 1e-9) {
@@ -450,6 +462,7 @@
         if (p.leadB && !nodePos[nb]) nodePos[nb] = toBoard(p.leadB);
       }
 
+      let segNet = null;              /* net of the run being laid down */
       const seg = (p0, p1, color) => {
         /* A NaN coordinate used to be swallowed by the length test (NaN < 0.4
            is false, so the trace was built, then projected to nothing). Refuse
@@ -460,7 +473,7 @@
           return;
         }
         if (Math.hypot(p1[0] - p0[0], p1[2] - p0[2]) < 0.4) return;
-        drawnRuns.push({ p0: [p0[0], p0[2]], p1: [p1[0], p1[2]] });
+        drawnRuns.push({ p0: [p0[0], p0[2]], p1: [p1[0], p1[2]], net: segNet });
         traceList.push(...trace(p0, p1, yTrace, W_TRACE, color));
       };
 
@@ -482,14 +495,15 @@
        * library circuits.
        */
       const placedRuns = [];
-      function crosses(a3, b3, netKey) {
+      function crosses(a3, b3, netKey, ignoreSameNet) {
         /* a3/b3 are 3D board points; the crossing test is 2D in (x, z). Using
            [1] here reads the y coordinate, which is the same for every trace,
            so every orientation came out collinear and no crossing was ever
            found — the selector silently always chose "straight". */
         const a = [a3[0], a3[2]], b = [b3[0], b3[2]];
         for (const r of placedRuns) {
-          if (r.net === netKey) continue;          /* same net may touch */
+          if (ignoreSameNet && r.net === netKey) continue;   /* replanning: own net */
+          if (!ignoreSameNet && r.net === netKey) continue;  /* same net may touch */
           const [c, d] = [r.a, r.b];
           const o = (p, q, rr) => {
             const v = (q[1] - p[1]) * (rr[0] - q[0]) - (q[0] - p[0]) * (rr[1] - q[1]);
@@ -500,72 +514,339 @@
         }
         return false;
       }
+      /* Candidate shapes for one lead. Every one of them is made only of
+         0-degree, 45-degree and 90-degree segments, because that is what a real
+         board looks like and because a student can then see at a glance that
+         two wires meeting at an odd angle are not the same wire. Free diagonals
+         at arbitrary angles (what this used to draw) read as scratches rather
+         than copper. */
       function shapeFor(pin, node, kind) {
-        if (kind === 'diag') return [[pin, node]];
-        if (kind === 'h') {
+        const dx = node[0] - pin[0], dz = node[2] - pin[2];
+        const sx = dx < 0 ? -1 : 1, sz = dz < 0 ? -1 : 1;
+        const adx = Math.abs(dx), adz = Math.abs(dz);
+        const segs = (mid) => (mid ? [[pin, mid], [mid, node]] : [[pin, node]]);
+
+        if (kind === 'd45') {
+          /* One 45-degree segment, then AXIS-ALIGNED the rest of the way. Going
+             45 then free-diagonal leaves the final leg at whatever angle the
+             part happens to sit at, which is the "rough connection" look. */
+          const d = Math.min(adx, adz);
+          if (d < 0.5) return segs(null);
+          const c = [pin[0] + sx * d, yTrace, pin[2] + sz * d];
+          if (adx > adz) {                 /* mostly across: 45, then across */
+            return [[pin, c], [c, [node[0], yTrace, c[2]]], [[node[0], yTrace, c[2]], node]];
+          }
+          /* mostly up/down: 45, then down/up */
+          return [[pin, c], [c, [c[0], yTrace, node[2]]], [[c[0], yTrace, node[2]], node]];
+        }
+        if (kind === 'hv') {
           const c = [node[0], yTrace, pin[2]];
+          return segs(c);
+        }
+        if (kind === 'vh') {
+          const c = [pin[0], yTrace, node[2]];
+          return segs(c);
+        }
+        if (kind === 'h45') {
+          /* across first, then 45, then across — only when x has further to go */
+          if (adx < adz - 0.5) return null;
+          const c = [node[0] - sx * adz, yTrace, pin[2]];
           return [[pin, c], [c, node]];
         }
-        const c = [pin[0], yTrace, node[2]];
+        /* 'v45': down/up first, then 45, then across */
+        if (adz < adx - 0.5) return null;
+        const c = [pin[0], yTrace, node[2] - sz * adx];
         return [[pin, c], [c, node]];
       }
-      function runToNode(pinPt, nodePt, colour, netKey) {
+      /* Order of preference when two shapes are equally free of crossings.
+         45-degree routing first (it is the PCB convention and it reads as
+         deliberate), then the pure right angles, then the mixed ones. */
+      const SHAPE_ORDER = ['d45', 'hv', 'vh', 'h45', 'v45'];
+
+      /* Choose a shape for one lead WITHOUT drawing it. Split out from
+         runToNode so the router can re-plan a whole net once every other net is
+         on the board; a lead drawn early cannot see the leads drawn after it,
+         and on the bridge that left s1 and s2 crossing each other right at V1. */
+      function planLead(pinPt, nodePt, netKey, ignoreSameNet) {
         let best = null;
-        for (const kind of ['diag', 'h', 'v']) {
+        for (let rank = 0; rank < SHAPE_ORDER.length; rank++) {
+          const kind = SHAPE_ORDER[rank];
           const segs = shapeFor(pinPt, nodePt, kind);
+          if (!segs) continue;
+          let cost = 0;
+          for (const [a, b] of segs) if (crosses(a, b, netKey, ignoreSameNet)) cost++;
+          if (!best || cost < best.cost) best = { cost, segs, kind, rank };
+          if (cost === 0) break;                  /* can't do better than clear */
+        }
+        if (!best) return { cost: 0, segs: [[pinPt, nodePt]] };
+        if (best.cost === 0) return best;
+
+        /* Nothing simple is clear. Try routing through a dogleg waypoint: a
+           mid point offset off the direct line, entered and left at right
+           angles. This is the last resort and it is what a human does when a
+           long run has to get past something — the collector-to-RC edge on the
+           common-emitter amplifier has to cross the supply rail, and no plain
+           L or 45 shape can miss it because the two runs genuinely span the
+           board.
+         */
+        const midX = (pinPt[0] + nodePt[0]) / 2, midZ = (pinPt[2] + nodePt[2]) / 2;
+        const span = Math.hypot(nodePt[0] - pinPt[0], nodePt[2] - pinPt[2]);
+        for (const off of [span * 0.45, -span * 0.45, span * 0.7, -span * 0.7]) {
+          /* offset perpendicular to the run, so the detour stays minimal */
+          const dx = nodePt[0] - pinPt[0], dz = nodePt[2] - pinPt[2];
+          const len = Math.hypot(dx, dz) || 1;
+          const wp = [midX - (dz / len) * off, yTrace, midZ + (dx / len) * off];
+          const via = shapeFor(pinPt, wp, 'd45');
+          const home = shapeFor(wp, nodePt, 'd45');
+          if (!via || !home) continue;
+          const segs = via.concat(home);
           let cost = 0;
           for (const [a, b] of segs) if (crosses(a, b, netKey)) cost++;
-          const key = [cost, kind === 'diag' ? 0 : (kind === 'h' ? 1 : 2)];
-          if (!best || key[0] < best.key[0] || (key[0] === best.key[0] && key[1] < best.key[1])) {
-            best = { key, segs };
-          }
+          if (!best || cost < best.cost) best = { cost, segs };
+          if (cost === 0) break;
         }
-        for (const [a, b] of best.segs) {
-          seg(a, b, colour);
-          placedRuns.push({ a: [a[0], a[2]], b: [b[0], b[2]], net: netKey });
-        }
+        return best;
       }
 
+      function drawLead(pinPt, plan, colour, netKey) {
+        segNet = netKey;
+        const pts = [pinPt];
+        for (const [a, b] of plan.segs) {
+          seg(a, b, colour);
+          placedRuns.push({ a: [a[0], a[2]], b: [b[0], b[2]], net: netKey });
+          pts.push(b);
+        }
+        (legsByNet[netKey] = legsByNet[netKey] || []).push({
+          pin: [pinPt[0], pinPt[2]],
+          pts: pts.map((q) => [q[0], q[2]])
+        });
+      }
+
+      function runToNode(pinPt, nodePt, colour, netKey) {
+        drawLead(pinPt, planLead(pinPt, nodePt, netKey), colour, netKey);
+      }
+
+      /* ---- connect each net as a SPANNING TREE over its own pins --------
+       *
+       * Every version before this one routed each pin to a single "net node".
+       * That node comes from the schematic layout, where it is a LABEL ANCHOR
+       * and can sit far from the parts: the divider's vout anchor is at
+       * (61,-135) while the pins it joins are at (18,18) and (40,-18), 150
+       * units away. Routing to it drew two long diagonals sweeping across empty
+       * laminate to a point with nothing on it — the "rough, unprofessional"
+       * look, and it also put extra copper on the board that corresponds to
+       * nothing in the circuit.
+       *
+       * A net is one electrical point, so the only thing that has to be true is
+       * that all its pins are connected. A minimum spanning tree over the pins
+       * does that with the shortest total copper, keeps every trace local to
+       * the parts it joins, and needs no phantom node at all. Junction pads go
+       * where three or more leads meet, which is exactly where a real board
+       * puts them.
+       */
+      const legsByNet = {};
       const netPins = {};
       for (const p of layout.comps) {
         if (p.missing) continue;
+        if (p.multi && p.termPts) {
+          /* a transistor or op-amp: one pin per terminal, each on its own net */
+          for (const role in p.termPts) {
+            /* termNet already holds the contracted net name from the layout */
+            const netName = (p.termNet && p.termNet[role]) || role;
+            const q = toBoard(p.termPts[role]);
+            (netPins[netName] = netPins[netName] || []).push(q);
+          }
+          continue;
+        }
         const na = p.na || p.c.from, nb = p.nb || p.c.to;
         const A2 = toBoard(p.a), B2 = toBoard(p.b);
-        const nA = nodePos[na], nB = nodePos[nb];
-        const colourA = isGnd(na) ? GROUND : COPPER;
-        const colourB = isGnd(nb) ? GROUND : COPPER;
-
-        if (nA) {
-          runToNode(A2, [nA[0], yTrace, nA[2]], colourA, na);
-          (netPins[na] = netPins[na] || []).push(A2);
-        }
-        if (nB) {
-          runToNode(B2, [nB[0], yTrace, nB[2]], colourB, nb);
-          (netPins[nb] = netPins[nb] || []).push(B2);
-        }
+        (netPins[na] = netPins[na] || []).push(A2);
+        (netPins[nb] = netPins[nb] || []).push(B2);
       }
+
+      /* Prim's algorithm on the pin positions, per net. Ties break on index so
+         the drawing is identical run to run — a board that reroutes itself
+         between page loads is unreadable in a way that is hard to diagnose. */
+      const dist2 = (a, b) => (a[0] - b[0]) * (a[0] - b[0]) + (a[2] - b[2]) * (a[2] - b[2]);
+      /* the edges of each net's spanning tree, as [fromPinIndex, toPinIndex] */
+      const treeEdges = {};
+      for (const nk in netPins) {
+        const pins = netPins[nk];
+        if (pins.length < 2) continue;
+        const edges = [];
+        const inTree = [0];
+        const pending2 = pins.map((_, i) => i).slice(1);
+        while (pending2.length) {
+          let bi = -1, bj = -1, bd = Infinity;
+          for (const i of inTree) {
+            for (let k = 0; k < pending2.length; k++) {
+              const j = pending2[k];
+              const d = dist2(pins[i], pins[j]);
+              if (d < bd) { bd = d; bi = i; bj = k; }
+            }
+          }
+          if (bi < 0 || bj < 0) break;
+          const j = pending2[bj];
+          edges.push([bi, j]);
+          inTree.push(j);
+          pending2.splice(bj, 1);
+        }
+        treeEdges[nk] = edges;
+      }
+
+      /* Lay the copper, then lay it again with the whole board visible.
+       *
+       * The shape chooser scores a lead against what is already placed, so a
+       * lead drawn early cannot see the leads drawn after it. On the bridge that
+       * left V1's two leads — s1 and s2 — crossing each other right between the
+       * source's own pins, which is the one place a crossing is most likely to
+       * be misread as a connection. A second pass costs one more traversal and
+       * lets every lead see every other net, so the shapes settle.
+       */
+      const layNet = (nk) => {
+        const pins = netPins[nk];
+        const colour = isGnd(nk) ? GROUND : COPPER;
+        for (const [i, j] of (treeEdges[nk] || [])) {
+          runToNode(pins[i], [pins[j][0], yTrace, pins[j][2]], colour, nk);
+        }
+      };
+      const resetCopper = () => {
+        traceList.length = 0;
+        drawnRuns.length = 0;
+        placedRuns.length = 0;
+        for (const k in legsByNet) delete legsByNet[k];
+      };
+
+      /* Choose the order the nets are drawn in.
+       *
+       * Each lead picks its shape against the copper already on the board, so
+       * the order changes the result: a net drawn first gets its ideal shape and
+       * shoves later nets aside. Repeated passes do not fix this — they keep
+       * overturning each other and never settle.
+       *
+       * Instead lay the whole board out for each of a small fixed set of orders
+       * (rotations of the sorted net list, and their reverses) and keep the one
+       * with the fewest crossings on differate nets. The candidate set depends
+       * only on the net names, so the same circuit always draws the same way.
+       */
+      const names = Object.keys(netPins).filter((k) => (treeEdges[k] || []).length).sort();
+      const cand = [];
+      /* rotations of the sorted list, their reverses, and rotations of a
+         pin-count ordering — all derived from the circuit, never random, so a
+         given schematic always draws the same board */
+      for (let r = 0; r < names.length; r++) {
+        cand.push(names.slice(r).concat(names.slice(0, r)));
+      }
+      const byCount = names.slice().sort((a, b) => {
+        const d = (netPins[a] || []).length - (netPins[b] || []).length;
+        return d !== 0 ? -d : (a < b ? -1 : 1);
+      });
+      for (let r = 0; r < byCount.length; r++) {
+        cand.push(byCount.slice(r).concat(byCount.slice(0, r)));
+      }
+      for (const c of cand.slice()) cand.push(c.slice().reverse());
+
+      let best = null;
+      for (const order of cand) {
+        resetCopper();
+        for (const nk of order) layNet(nk);
+        let cross = 0;
+        for (let i = 0; i < drawnRuns.length; i++) {
+          for (let j = i + 1; j < drawnRuns.length; j++) {
+            const A = drawnRuns[i], B = drawnRuns[j];
+            if (A.net === B.net) continue;
+            const o2 = (p, q, r) => {
+              const v = (q[1] - p[1]) * (r[0] - q[0]) - (q[0] - p[0]) * (r[1] - q[1]);
+              return Math.abs(v) < 1e-9 ? 0 : (v > 0 ? 1 : 2);
+            };
+            const o1 = o2(A.p0, A.p1, B.p0), o3 = o2(A.p0, A.p1, B.p1);
+            const o4 = o2(B.p0, B.p1, A.p0), o5 = o2(B.p0, B.p1, A.p1);
+            if (o1 && o3 && o4 && o5 && o1 !== o3 && o4 !== o5) cross++;
+          }
+        }
+        if (!best || cross < best.cross) best = { cross, order };
+        if (cross === 0) break;
+      }
+      /* put the winning layout back on the board */
+      resetCopper();
+      for (const nk of (best ? best.order : names)) layNet(nk);
 
       /* A junction pad at every part pin and one bigger one at each net node:
          the node pad is what makes "these wires are the same wire" readable at
          a glance, and it is the thing the old bus picture was missing. */
       for (const p of layout.comps) {
         if (p.missing) continue;
+        if (p.multi && p.termPts) {
+          for (const role in p.termPts) {
+            const q = toBoard(p.termPts[role]);
+            padList.push(...pad(q[0], q[2], 4.6, yTrace + 0.05, '#dfc27a'));
+          }
+          continue;
+        }
         const A2 = toBoard(p.a), B2 = toBoard(p.b);
         padList.push(...pad(A2[0], A2[2], 4.6, yTrace + 0.05, '#dfc27a'));
         padList.push(...pad(B2[0], B2[2], 4.6, yTrace + 0.05, '#dfc27a'));
       }
-      for (const nk in nodePos) {
-        const q = nodePos[nk];
-        if (!q) continue;
+      /* A net gets a junction pad and a name badge ONLY if copper was actually
+         drawn for it.
+       *
+       * The old loop walked `nodePos`, which collects a node point from every
+       * part's leadA/leadB whether or not that net has two pins to join. Nets
+       * known to only one part — and the label anchors of parts whose copper
+       * went elsewhere — produced pads sitting on bare laminate with nothing
+       * attached: two unexplained copper discs on the ce-amp board, which read
+       * as broken-off connections. A net with fewer than two pins needs no
+       * wire, so it needs no pad and no badge either.
+       */
+      for (const nk in netPins) {
+        const pins = netPins[nk] || [];
+        const legs = legsByNet[nk] || [];
+        if (!legs.length) continue;                 /* nothing was drawn */
         const colour = isGnd(nk) ? '#b08b3e' : '#f0d79a';
-        padList.push(...pad(q[0], q[2], 7.2, yTrace + 0.05, colour));
-        netRoute[nk] = { node: [q[0], yTrace, q[2]], pins: (netPins[nk] || []) };
-        /* Name the node on the board. The schematic labels its nodes, which is
-           most of why it is readable; the board had only reference designators,
-           so a student could see wires converging somewhere and had no way to
-           know that place was, say, `vp`. */
-        const label = String(nk);
-        labels.push({ id: label, at: [q[0], yTrace + 1.5, q[2] - 13], kind: 'net' });
+
+        /* A junction pad goes where THREE OR MORE leads meet — that is the only
+           place a real board puts one. With a spanning tree over the pins the
+           "net node" the layout reported is no longer meaningful (it is a label
+           anchor, often far from every part), so hanging a pad on it left discs
+           of copper on bare laminate with nothing attached: two of those on the
+           ce-amp board read as broken-off connections. Count pins instead. */
+        /* The junction pad goes on a pin that three leads actually share, NOT
+           on the layout's label anchor.
+           *
+           * `nodePos` is the schematic's net anchor: inv-amp's `ninv` anchor is
+           * at (0,-135) while its three pins sit around (27,21), 158 units away.
+           * Hanging a 7.2-radius pad there drew a lone copper disc on bare
+           * laminate with nothing touching it, which is exactly what a broken
+           * connection looks like. A junction is a place where copper meets, so
+           * pick the pin with the most leads landing on it — that point is
+           * always on the metal by construction.
+           */
+        let hubPin = null;
+        if (pins.length >= 3) {
+          let bestN = 0;
+          for (const q of pins) {
+            let n = 0;
+            for (const leg of legs) {
+              if (Math.hypot(leg.pin[0] - q[0], leg.pin[1] - q[2]) < 1) n++;
+            }
+            if (n > bestN) { bestN = n; hubPin = q; }
+          }
+        }
+        if (hubPin) {
+          padList.push(...pad(hubPin[0], hubPin[2], 7.2, yTrace + 0.05, colour));
+        }
+        netRoute[nk] = {
+          node: hubPin ? [hubPin[0], yTrace, hubPin[2]] : null,
+          pins: pins,
+          legs: legs
+        };
+        /* Name the net near the pins it actually joins, not at the anchor. */
+        if (pins.length) {
+          let lx = 0, lz = 0;
+          for (const pt of pins) { lx += pt[0]; lz += pt[2]; }
+          lx /= pins.length; lz /= pins.length;
+          labels.push({ id: String(nk), at: [lx, yTrace + 1.5, lz - 15], kind: 'net' });
+        }
       }
     }
 
@@ -593,26 +874,105 @@
     const ufFlow = layout && layout.net && layout.net.uf;
     const keyOfNet = (n) => (ufFlow ? ufFlow.find(n) : n);
 
-    /* Walk a net's copper from one pin to another THROUGH ITS NODE, which is
-       the only place the copper actually converges now. The copper layer draws
-       every pin to the net node, so a dot that leaves one part must run to the
-       node and back out to the next part — exactly what the metal does. */
+    /* Walk a net's copper from one pin to another along THE METAL THAT WAS
+       ACTUALLY DRAWN.
+     *
+     * This used to recompute a path (an L-bend through the net node) that no
+     * longer matched what the copper layer drew, and the two drifted apart as
+     * the router changed. The dots then walked a path through empty laminate
+     * while the traces sat somewhere else — which is exactly the "electrons are
+     * not following the connections" report, and it showed up as a ring of dots
+     * floating in the green with no trace under them.
+     *
+     * Now the router records each lead's polyline as it lays the copper down
+     * (`legsByNet`), and this function only ever replays those points. There is
+     * no second opinion about where the metal is.
+     */
     const yCopper = -H / 2 + 0.65;
+
+    /* distance from `pt` to the end of a record leg, in board space */
+    const legGap = (leg, pt) => {
+      const e = leg.pts[leg.pts.length - 1];
+      return Math.hypot(e[0] - pt[0], e[1] - pt[1]);
+    };
+
     function copperBetween(netKey, fromPt, toPt) {
       const route = netRoute[netKey];
-      const node = route && route.node;
-      if (!node) {
-        /* no node recorded (degenerate net): go straight, still on the plane */
+      const legs = (route && route.legs) || [];
+      const target = [toPt[0], toPt[2]];
+      const lift = (q) => [q[0], yCopper, q[1]];
+
+      if (!legs.length) {
+        /* Degenerate net with no drawn copper at all. Move on the copper plane
+           rather than through the parts. */
         return [[toPt[0], yCopper, toPt[2]]];
       }
+
+      /* Walk the net's SPANNING TREE from the pin we are leaving to the pin we
+         are heading for.
+       *
+       * Each recorded leg is a chain of pins (the tree edge it drew), and a net
+         with more than two pins is a tree, not a fan through one node. Picking
+         "the leg nearest the destination" only works for a fan: on the op-amp
+         circuits the tree branches, so the nearest leg was often on a different
+         branch and the dots jumped 70 px of empty laminate to reach it.
+       *
+       * Both endpoints are pins of real parts, so the search starts at the pin
+         nearest `fromPt` and ends at the pin nearest `toPt`. Ties break on the
+         pin's position so the result is stable across frames.
+       */
+      const near = (q, pt) => Math.hypot(q[0] - pt[0], q[1] - pt[1]);
+      const endsOf = (leg) => [leg.pts[0], leg.pts[leg.pts.length - 1]];
+
+      /* node -> list of {other, path} where path is the polyline from this node */
+      const adj = {};
+      const touch = (k) => (adj[k] = adj[k] || []);
+      for (const leg of legs) {
+        const [a, b] = endsOf(leg);
+        const ka = a[0].toFixed(2) + ',' + a[1].toFixed(2);
+        const kb = b[0].toFixed(2) + ',' + b[1].toFixed(2);
+        touch(ka).push({ key: kb, path: leg.pts });
+        touch(kb).push({ key: ka, path: leg.pts.slice().reverse() });
+      }
+
+      const keys = Object.keys(adj);
+      if (!keys.length) return [[toPt[0], yCopper, toPt[2]]];
+
+      let startKey = keys[0], endKey = keys[0];
+      let bestS = Infinity, bestE = Infinity;
+      for (const k of keys) {
+        const q = k.split(','), pt = [parseFloat(q[0]), parseFloat(q[1])];
+        const ds = near(pt, [fromPt[0], fromPt[2]]);
+        const de = near(pt, target);
+        if (ds < bestS - 1e-6) { bestS = ds; startKey = k; }
+        if (de < bestE - 1e-6) { bestE = de; endKey = k; }
+      }
+      if (startKey === endKey) return [lift(adj[startKey][0].path[0])];
+
+      /* breadth-first over the tree: it has no cycles, so BFS is the path */
+      const prev = { [startKey]: null };
+      const q = [startKey];
+      while (q.length) {
+        const k = q.shift();
+        if (k === endKey) break;
+        for (const nb of adj[k]) {
+          if (prev[nb.key] !== undefined) continue;
+          prev[nb.key] = { from: k, path: nb.path };
+          q.push(nb.key);
+        }
+      }
+      if (prev[endKey] === undefined) return [[toPt[0], yCopper, toPt[2]]];
+
+      /* rebuild the polyline from start to end */
+      const chain = [];
+      for (let k = endKey; k !== startKey; k = prev[k].from) chain.unshift(prev[k].path);
       const out = [];
-      /* run to the node along the L-bend the trace uses, then out to the pin */
-      const bendIn = [node[0], yCopper, fromPt[2]];
-      const bendOut = [node[0], yCopper, toPt[2]];
-      for (const q of [bendIn, node, bendOut, [toPt[0], yCopper, toPt[2]]]) {
-        const last = out[out.length - 1];
-        if (last && Math.hypot(last[0] - q[0], last[2] - q[2]) < 0.01) continue;
-        out.push(q);
+      for (const path of chain) {
+        for (const pt of path) {
+          const last = out[out.length - 1];
+          if (last && Math.hypot(last[0] - pt[0], last[2] - pt[1]) < 0.01) continue;
+          out.push(lift(pt));
+        }
       }
       return out;
     }
