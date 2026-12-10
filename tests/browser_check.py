@@ -32,10 +32,16 @@ def free_port():
     s = socket.socket(); s.bind(('127.0.0.1', 0)); p = s.getsockname()[1]; s.close(); return p
 
 def main():
-    port = free_port()
-    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=DIST)
-    srv = http.server.ThreadingHTTPServer(('127.0.0.1', port), handler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    LIVE = os.environ.get('CL_LIVE')
+    if LIVE:
+        url = LIVE
+        srv = None
+    else:
+        port = free_port()
+        handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=DIST)
+        srv = http.server.ThreadingHTTPServer(('127.0.0.1', port), handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        url = 'http://127.0.0.1:%d/' % port
 
     from playwright.sync_api import sync_playwright
     with sync_playwright() as pw:
@@ -43,7 +49,7 @@ def main():
         pg = b.new_page(viewport={'width': 1400, 'height': 1050})
         errs = []
         pg.on('pageerror', lambda e: errs.append(str(e)))
-        pg.goto('http://127.0.0.1:%d/' % port, wait_until='load')
+        pg.goto(url, wait_until='load')
         pg.wait_for_timeout(2200)
         pg.evaluate('(c) => CL.ui.adopt(c)', CIRC)
         pg.wait_for_timeout(1600)
@@ -131,6 +137,61 @@ def main():
         }""")
         check('PCB slab is a single drawer', slabFirst)
 
+        # 4. the copper must actually JOIN the pins it claims to join. It is
+        #    easy to draw metal that looks like wiring while every net is open.
+        wiring = pg.evaluate("""() => {
+          const st = CL.ui.State;
+          const L = CL.schematic.chooseLayout(st.circuit, {});
+          const sc = CL.three.buildScene(st.circuit, L, st.reading);
+          const S = sc.S, H = sc.boardH;
+          const toB = (q) => [(q.x - L.width / 2) * S, (q.y - L.height / 2) * S];
+          const foot = sc.traces.map((t) => {
+            const xs = t.pts.map((q) => q[0]), zs = t.pts.map((q) => q[2]);
+            return { x0: Math.min(...xs) - 0.7, x1: Math.max(...xs) + 0.7,
+                     z0: Math.min(...zs) - 0.7, z1: Math.max(...zs) + 0.7 };
+          });
+          const onCopper = (x, z) => foot.some((f) => x >= f.x0 && x <= f.x1 && z >= f.z0 && z <= f.z1);
+          const nets = {};
+          for (const p of L.comps) {
+            const uf = L.net.uf;
+            for (const [k, pt] of [[uf.find(p.c.from), toB(p.a)], [uf.find(p.c.to), toB(p.b)]])
+              (nets[k] = nets[k] || []).push({ id: p.c.id, pt });
+          }
+          const problems = [];
+          for (const k in nets) {
+            const pins = nets[k];
+            if (pins.length < 2) continue;
+            for (const q of pins) if (!onCopper(q.pt[0], q.pt[1])) problems.push(k + ': ' + q.id + ' pin off copper');
+            const o = pins.slice().sort((a, b) => a.pt[0] - b.pt[0]);
+            for (let i = 0; i + 1 < o.length; i++) {
+              const ax = o[i].pt[0], bx = o[i + 1].pt[0];
+              for (let s = 0; s <= 20; s++) {
+                const x = ax + (bx - ax) * s / 20;
+                if (!foot.some((f) => x >= f.x0 && x <= f.x1)) {
+                  problems.push(k + ': ' + o[i].id + ' -> ' + o[i + 1].id + ' broken');
+                  break;
+                }
+              }
+            }
+          }
+          return { nets: Object.keys(nets).length, problems, traces: sc.traces.length };
+        }""")
+        check('copper joins every pin on every net', not wiring['problems'],
+              '; '.join(wiring['problems'][:4]))
+
+        # 5. copper must be visible: real raised solids, not flat decals that the
+        #    board slab paints over
+        raised = pg.evaluate("""() => {
+          const st = CL.ui.State;
+          const L = CL.schematic.chooseLayout(st.circuit, {});
+          const sc = CL.three.buildScene(st.circuit, L, st.reading);
+          return sc.traces.filter((t) => {
+            const ys = t.pts.map((q) => q[1]);
+            return Math.max(...ys) - Math.min(...ys) > 0.5;   // has height
+          }).length;
+        }""")
+        check('copper has real height', raised > 20, raised)
+
         # a bare DC supply must never be turned into a 50 Hz sine
         dc = pg.evaluate("""() => {
           const c = CL.ui.State.circuit.components.find(x => x.id === 'V3');
@@ -138,7 +199,7 @@ def main():
         }""")
         check('5 V supply stays DC', dc['wave'] == 'dc', json.dumps(dc))
         b.close()
-    srv.shutdown()
+    if srv: srv.shutdown()
     print('browser tier: ' + ('FAIL' if fails else 'all pass'))
     return 1 if fails else 0
 
