@@ -235,28 +235,38 @@
     const padList = [];    // solder pads at every node
     const nodeAt = {};     // node id -> board-space point
     const labels = [];     // { id, at:[x,y,z] } reference designators
-    const S = 0.80;        // schematic px -> board units
+    /* The layout's spacing is tuned for a line drawing. Bodies are a fixed
+       size in board units, so the taller this factor the more air there is
+       between them: at 0.80 a four-part circuit packed its cans shoulder to
+       shoulder. 1.15 keeps the same board geometry but gives every part room
+       to be seen. */
+    const S = 1.15;        // schematic px -> board units
     const H = 7;           // board thickness (a PCB, not a plank)
 
-    // work out the extent of the real components so the board hugs them
-    let x0 = 1e9, x1 = -1e9, z0 = 1e9, z1 = -1e9;
-    for (const p of layout.comps) {
-      if (p.missing) continue;
-      /* the schematic canvas is tall enough to hold the tallest column, which
-         leaves long empty stretches when a circuit is mostly wide. Crop the
-         PCB to the parts it actually carries, or the components end up as
-         postage stamps in the middle of a green field. */
-      const pts = [p.a, p.b, p.leadA || p.a, p.leadB || p.b];
-      for (const q of pts) {
-        const ax = (q.x - layout.width / 2) * S, az = (q.y - layout.height / 2) * S;
-        x0 = Math.min(x0, ax); x1 = Math.max(x1, ax);
-        z0 = Math.min(z0, az); z1 = Math.max(z1, az);
-      }
-    }
-    if (!isFinite(x0)) { x0 = -80; x1 = 80; z0 = -60; z1 = 60; }
-    const MARGIN = 22;
-    const bw = (x1 - x0) + MARGIN * 2, bh = (z1 - z0) + MARGIN * 2;
-    const cx = (x0 + x1) / 2, cz = (z0 + z1) / 2;
+    /* ------------------------------------------------------------------ *
+     * ONE coordinate frame for the whole board.
+     *
+     * This used to go wrong badly on small circuits: the PCB rectangle was
+     * sized from the parts' *node* points (leadA/leadB) while the bodies were
+     * placed at their *body* points (a/b). Those are not the same frame, so the
+     * slab ended up in one place and the components in another — on the
+     * half-wave rectifier the board covered x 31..238 while every part sat at
+     * x -65..218, leaving V1, D1, C1 and RL hanging off the edge.
+     *
+     * Now the layout reports a single `extent` covering bodies AND nodes, every
+     * point is mapped through that one extent, and the PCB is inset from the
+     * same rectangle. A part cannot land off the board because both come from
+     * the same numbers.
+     * ------------------------------------------------------------------ */
+    const ex = layout.extent || { x0: 0, y0: 0, x1: layout.width, y1: layout.height };
+    const MARGIN = 16;                       /* laminate border, in layout px */
+    const bx0 = ex.x0 - MARGIN, bx1 = ex.x1 + MARGIN;
+    const bz0 = ex.y0 - MARGIN, bz1 = ex.y1 + MARGIN;
+    const midX = (bx0 + bx1) / 2, midZ = (bz0 + bz1) / 2;
+    let x0 = (bx0 - midX) * S, x1 = (bx1 - midX) * S;
+    let z0 = (bz0 - midZ) * S, z1 = (bz1 - midZ) * S;
+    const bw = x1 - x0, bh = z1 - z0;
+    const cx = 0, cz = 0;
     /* Board first, and flagged so the renderer can draw it before anything
        else. Sorting purely by centroid depth let the big slab win the depth
        test against parts standing further from the camera's centre line, which
@@ -266,7 +276,7 @@
     faces.push(...box(cx, -H / 2 - 1, cz - bh / 2 + 9, bw - 14, 2, 6, '#b98b3a', { kind: 'rail' }));
     faces.push(...box(cx, -H / 2 - 1, cz + bh / 2 - 9, bw - 14, 2, 6, '#b98b3a', { kind: 'rail' }));
 
-    const toBoard = (p) => [(p.x - layout.width / 2) * S, -H / 2, (p.y - layout.height / 2) * S];
+    const toBoard = (p) => [(p.x - midX) * S, -H / 2, (p.y - midZ) * S];
 
     for (const p of layout.comps) {
       if (p.missing) continue;
@@ -522,11 +532,11 @@
     }
 
     // recentre the whole scene on the origin
-    for (const f of faces) for (const pt of f.pts) { pt[0] -= cx; pt[2] -= cz; }
-    for (const t of traceList) for (const pt of t.pts) { pt[0] -= cx; pt[2] -= cz; }
-    for (const t of padList) for (const pt of t.pts) { pt[0] -= cx; pt[2] -= cz; }
-    for (const f of flows) for (const pt of f.pts) { pt[0] -= cx; pt[2] -= cz; }
-    for (const l of labels) { l.at = [l.at[0] - cx, l.at[1], l.at[2] - cz]; }
+    /* nothing to re-centre: the mapping above is already centred on the board */
+
+
+
+
     for (const a of anim) {
       a.A = [a.A[0] - cx, a.A[1], a.A[2] - cz];
       a.B = [a.B[0] - cx, a.B[1], a.B[2] - cz];
