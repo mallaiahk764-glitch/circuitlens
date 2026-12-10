@@ -264,7 +264,10 @@
           a: { x: xc, y: yTop },        // leave from the top rail
           b: { x: xc, y: yBot },        // arrive at the bottom rail
           x: xc, y, vertical: true,
-          inner: (v.from === supply || v.from === ground) ? v.to : v.from
+          inner: (v.from === supply || v.from === ground) ? v.to : v.from,
+          /* the two nets this rung joins, so the board and the label pass can
+             address it by net like any other part */
+          na: v.from, nb: v.to
         });
       });
     }
@@ -277,7 +280,8 @@
       placed.push({
         c: h.c,
         a: { x: x1, y }, b: { x: x2, y },
-        x: (x1 + x2) / 2, y, vertical: false
+        x: (x1 + x2) / 2, y, vertical: false,
+        na: h.from, nb: h.to
       });
     });
 
@@ -423,6 +427,21 @@
     labels += `<text x="${sx}" y="${sy + 47}" font-size="10.5" text-anchor="middle" paint-order="stroke"
       stroke="#0b1119" stroke-width="3.4" fill="var(--label-dim)" font-weight="600">${esc(B.src.id)}</text>`;
 
+    /* Name the diamond's nodes. This renderer has its own fixed geometry and
+       never reaches the net-mode labelling block, so the bridge used to be drawn
+       with no s1 / s2 / vp / vm at all even though those are exactly the names
+       the netlist and the board use. */
+    if (O.showNodeLabels !== false) {
+      for (const nk of Object.keys(nodeXY)) {
+        const q = nodeXY[nk];
+        if (!q) continue;
+        labels += `<text x="${q.x}" y="${q.y - 10}" font-size="10" text-anchor="middle"
+          paint-order="stroke" stroke="#0b1119" stroke-width="3.2"
+          fill="var(--label-dim)">${esc(String(nk))}</text>`;
+        labels += `<circle cx="${q.x}" cy="${q.y}" r="3.2" fill="var(--wire)"/>`;
+      }
+    }
+
     const svg = `<svg xmlns="${NS}" viewBox="0 0 ${W} ${H}" width="100%"
       class="cl-schematic" preserveAspectRatio="xMidYMid meet"
       style="--wire:#d7e2ef;--glyph-fill:#0d1622;--label:#cfe0f2;--label-dim:#7d93ad">
@@ -515,6 +534,17 @@
     labels += `<text x="${sumP.x - 8}" y="${sumP.y + 22}" font-size="10" text-anchor="end" fill="var(--label-dim)">${esc(A.inv)}</text>`;
     labels += `<text x="${outP.x}" y="${outP.y - 12}" font-size="10" text-anchor="middle" fill="var(--label-dim)">${esc(A.out)}</text>`;
     labels += `<text x="${opP.x - 6}" y="${opP.y - 30}" font-size="10.5" text-anchor="middle" paint-order="stroke" stroke="#0b1119" stroke-width="3.2" fill="var(--label-dim)" font-weight="600">${esc(A.op.id)}</text>`;
+    /* Name the input and summing nodes. This renderer draws its own fixed
+       geometry and never reaches the net-mode labelling block, so inv-amp came
+       out with no `vin` on it while the netlist and the board both called that
+       net vin. */
+    if (O.showNodeLabels !== false) {
+      const tag = (q, txt, right) => `<text x="${q.x + (right ? 16 : 0)}" y="${q.y - 12}"
+        font-size="10" text-anchor="${right ? 'start' : 'middle'}" paint-order="stroke"
+        stroke="#0b1119" stroke-width="3.2" fill="var(--label-dim)">${esc(String(txt))}</text>`;
+      labels += tag({ x: srcP.x, y: srcP.y + 26 }, vin, false);
+    }
+
     // source caption
     labels += `<text x="${srcP.x}" y="${srcP.y + 34}" font-size="11" text-anchor="middle" paint-order="stroke" stroke="#0b1119" stroke-width="3.4" fill="var(--label)">${esc(valueLabel(A.src) || '')}</text>`;
 
@@ -538,6 +568,69 @@
     return L;
   }
 
+  /* Does this circuit need a MESH picture, or will a ladder do?
+   *
+   * A union-find cycle test is too eager: the voltage divider is
+   * V1: vin-gnd, R1: vin-vout, R2: vout-gnd, and R2 closes a ring — but that
+   * ring is just the circuit, and the ladder draws it perfectly as two rungs
+   * between the supply bus and the return. What the ladder CANNOT draw is a
+   * ring with parts on both sides of it, like the bridge's four diodes around
+   * the diamond, because every part has to be a rung.
+   */
+  function isMesh(circuit) {
+    const COMPS = (circuit && circuit.components) || [];
+    const gndRe = /^(gnd|0|ground|earth|vss)$/i;
+    let supply = null;
+    for (const c of COMPS) {
+      if (!/^(vsource|isource|vdc|v)$/i.test(c.type || '')) continue;
+      for (const n of [c.from, c.to]) {
+        if (n != null && !gndRe.test(n)) { supply = n; break; }
+      }
+      if (supply) break;
+    }
+    const per = {};
+    const add = (n) => { if (n != null) per[n] = (per[n] || 0) + 1; };
+    for (const c of COMPS) {
+      if (c.type === 'bjt' || c.type === 'opamp') {
+        const pn = c.pins || {};
+        for (const k of Object.keys(pn)) add(pn[k]);
+        continue;
+      }
+      add(c.from); add(c.to);
+    }
+    for (const n of Object.keys(per)) {
+      if (gndRe.test(n)) continue;
+      if (supply && n === supply) continue;
+      if (per[n] >= 3) return true;
+    }
+    return false;
+  }
+
+  /* The layout the 2D sketch is drawn from.
+   *
+   * Two engines exist and they are good at different things. The ladder engine
+   * puts a supply bus on top, a return at the bottom and one rung per part — the
+   * textbook picture, and unambiguous for a series/parallel circuit. The netlist
+   * engine reasons about nodes and channels; it is the only one that can draw a
+   * MESH like the bridge's diamond.
+   *
+   * A circuit with a transistor or an op-amp keeps the netlist drawing whichever
+   * shape it is, because the ladder renderer has no sound way to draw a THIRD
+   * terminal: a transistor's base is not on a rail, so it cannot be a rung, and
+   * wiring it to its net's middle-row position landed the lead exactly on the
+   * ground rail — a picture saying the base is shorted to ground. A wrong
+   * picture is worse than a plain one.
+   */
+  function sketchLayout(circuit, opts) {
+    const hasMulti = ((circuit && circuit.components) || [])
+      .some((c) => c.type === 'bjt' || c.type === 'opamp');
+    if (hasMulti || isMesh(circuit)) return chooseLayout(circuit, opts);
+    let L = null;
+    try { L = layout(circuit, opts); } catch (e) { L = null; }
+    if (L && L.comps && L.comps.length) return L;
+    return chooseLayout(circuit, opts);
+  }
+
   /* ------------------------------ render --------------------------------- */
   function render(circuit, opts) {
     const O = Object.assign({ showValues: true, showNodeLabels: true }, opts || {});
@@ -547,7 +640,7 @@
     if (A) return renderAmp(circuit, A, O);
     /* Prefer the netlist engine: it keeps each part on its own two nodes, so
        topology is never bent into a ladder. Fall back only if it cannot place. */
-    const L = chooseLayout(circuit, O);
+    const L = sketchLayout(circuit, O);
     const netMode = L && L.layoutKind === 'net';
     const { comps, width, height, pos } = L;
 
@@ -739,34 +832,99 @@
     }
     // node labels: in net mode every real node gets its name at its own point
     if (O.showNodeLabels && netMode) {
-      const gid = L.net.uf.find(L.ground);
-      for (const id of Object.keys(L.posById)) {
-        if (id === gid) continue;
-        const q = L.posById[id];
-        /* Show the node name EXACTLY as the book prints it. Stripping a
+      /* Label EVERY net the circuit actually uses, not just the ones the
+         layout happened to give a position to.
+       *
+       * `posById` is built from the channel edges, so a net whose parts all
+       * sit inside one column never got an entry: the bridge drew no s1, s2, vp
+       * or vm at all, inv-amp drew no vin, and led drew no na. The drawing then
+       * named a different set of nodes from the netlist it came from, which is
+       * exactly the "node names do not match" complaint.
+       *
+       * For a net with no layout position, use the midpoint of the terminals
+       * that sit on it — that is always on the copper by construction.
+       */
+      const gid = L.net && L.net.uf ? L.net.uf.find(L.ground) : null;
+      const pinAt = {};
+      for (const p of L.comps) {
+        if (p.multi && p.termPts && p.termNet) {
+          for (const r in p.termPts) {
+            const n = L.net && L.net.uf ? L.net.uf.find(p.termNet[r]) : p.termNet[r];
+            (pinAt[n] = pinAt[n] || []).push(p.termPts[r]);
+          }
+          continue;
+        }
+        const na = p.na != null ? p.na : p.c.from;
+        const nb = p.nb != null ? p.nb : p.c.to;
+        if (na != null && p.a) (pinAt[na] = pinAt[na] || []).push(p.a);
+        if (nb != null && p.b) (pinAt[nb] = pinAt[nb] || []).push(p.b);
+      }
+      const seen = {};
+      const all = Object.assign({}, L.posById || {});
+      for (const n of Object.keys(pinAt)) if (!all[n]) all[n] = null;
+      for (const id of Object.keys(all)) {
+        if (id === gid) continue;                 /* the ground symbol names it */
+        if (id === String(gid)) continue;
+        let q = all[id];
+        if (!q) {
+          const pts = pinAt[id] || [];
+          if (!pts.length) continue;
+          let sx = 0, sy = 0;
+          for (const t of pts) { sx += t.x; sy += t.y; }
+          q = { x: sx / pts.length, y: sy / pts.length };
+        }
+        if (seen[id]) continue;
+        seen[id] = 1;
+        /* Show the node name EXACTLY as the circuit prints it. Stripping a
            leading "n_" turned NODE_A into lowercase "node_a" and made the
            drawing look like a different circuit from the page. */
-        const label = id;
         nodesSvg += `<text x="${q.x}" y="${q.y - 8}" font-size="10" text-anchor="middle"
           paint-order="stroke" stroke="#0b1119" stroke-width="3.2"
-          fill="var(--label-dim)">${esc(label)}</text>`;
+          fill="var(--label-dim)">${esc(String(id))}</text>`;
         nodesSvg += `<circle cx="${q.x}" cy="${q.y}" r="3.2" fill="var(--wire)"/>`;
       }
     }
     // node labels for the middle-row nodes
     if (O.showNodeLabels && !netMode) {
       const done = new Set();
-      for (const p of comps) {
-        if (!p.vertical) continue;
-        const inner = p.inner;
-        if (!inner || inner === supply || inner === ground || done.has(inner)) continue;
-        done.add(inner);
-        if (/^(collector|base|emitter|drain|gate|source|c|b|e|out|output|in[+-]?|n[a-z]?[+-]?|nd\d*)$/i.test(inner)) continue;
-        if (/^(s\d+|n\d*|vm|vp|vx|nx|ny|mid|na)$/i.test(inner)) continue;
-        // never print a node name on top of a device symbol
-        nodesSvg += `<text x="${p.x - 21}" y="${p.y + 30}" font-size="10" text-anchor="end"
+      /* Also name nets that appear only on HORIZONTAL parts or on sources. The
+         loop below visits vertical parts only, so a net used solely by a
+         horizontal part (led's `na`, the divider's `vin`) was never labelled at
+         all, even though the board and the netlist both name it. */
+      /* Name EVERY net the circuit uses, wherever it appears.
+       *
+       * There used to be two loops here, and a hardcoded skip list between them
+       * (`s\d+|n\d*|vm|vp|nx|ny|mid|na`) that was written to hide auto-generated
+       * names because they were noisy where they landed. The effect was that a
+       * real net called `na` was never drawn at all, while the netlist and the
+       * board both called it na — the drawing and the circuit disagreed, which
+       * is the complaint this whole pass is about.
+       *
+       * Naming every net is correct even when a name is terse. What was actually
+       * wrong was WHERE they landed: on top of a glyph. So the label is offset
+       * away from the part instead of being suppressed.
+       */
+      const placeLabel = (n, p, q) => {
+        if (done.has(n)) return;
+        done.add(n);
+        const above = q.y < (yTop + yBot) / 2;
+        const tx = q.x + (p.vertical ? 0 : 0);
+        const ty = above ? q.y - 12 : q.y + 18;
+        nodesSvg += `<text x="${tx}" y="${ty}" font-size="10" text-anchor="middle"
           paint-order="stroke" stroke="#0b1119" stroke-width="3.2"
-          fill="var(--label-dim)">${esc(inner)}</text>`;
+          fill="var(--label-dim)">${esc(String(n))}</text>`;
+      };
+      for (const p of comps) {
+        /* the inner node of a rung is named at the rung's own mid-height, where
+           the wire it belongs to actually is */
+        if (p.vertical && p.inner && p.inner !== supply && p.inner !== ground) {
+          placeLabel(p.inner, p, { x: p.x, y: p.y });
+        }
+        for (const n of [p.na, p.nb]) {
+          if (!n || n === supply || n === ground) continue;
+          const q = p.vertical ? { x: p.x, y: p.y } : { x: p.x, y: p.y };
+          placeLabel(n, p, q);
+        }
       }
     }
 
@@ -830,5 +988,5 @@
     return x.toFixed(2).replace(/\.?0+$/, '');
   }
 
-  CL.schematic = { render, layout, chooseLayout, valueLabel, fmtEng, esc };
+  CL.schematic = { render, layout, chooseLayout, sketchLayout, valueLabel, fmtEng, esc };
 })();
