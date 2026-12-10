@@ -36,6 +36,10 @@
     /* Accounts start after the first circuit is painted, so the visitor is
        never looking at an empty page while Firebase negotiates. */
     if (CL.accounts && CL.accounts.boot) setTimeout(() => CL.accounts.boot(), 0);
+    paintAiState();
+    /* The shared-key line says "sign in", so it must repaint when the student
+       does sign in or out. accounts owns that event; listen without coupling. */
+    if (CL.auth && CL.auth.onChange) CL.auth.onChange(() => setTimeout(paintAiState, 0));
     /* The tutor needs to exist before the first circuit is adopted, so it can
        receive the cl:circuit event and load that circuit's conversation. */
     if (CL.tutor && CL.tutor.boot) CL.tutor.boot();
@@ -116,7 +120,17 @@
       }
       toast('Saved — ' + CL.ai.providerName(prov) + ' key active on this device');
       $('#keyrow').hidden = false;
+      paintAiState();
       if (State.circuit) status('Key active. Upload a photo or describe a circuit.', 'ok');
+    });
+
+    const forget = $('#keyForget');
+    if (forget) forget.addEventListener('click', () => {
+      State.key = '';
+      try { localStorage.removeItem('cl_key'); } catch (e) {}
+      const inp = $('#keyInput'); if (inp) inp.value = '';
+      paintAiState();
+      toast(CL.ai.hasDefault() ? 'Back on the shared key' : 'Key removed');
     });
     $$('[data-cam]').forEach((b) => b.addEventListener('click', () => {
       const a = b.dataset.cam;
@@ -246,11 +260,91 @@
     toast('Photo removed');
   }
 
+  /* ------------------------- who may spend AI? --------------------------
+   * Rules, in order:
+   *   - a student with their OWN key can always use AI, even signed out;
+   *   - the site's built-in key costs money, so it needs a signed-in account
+   *     and a small daily allowance, counted per account in this browser.
+   * The count lives in localStorage, so clearing it is possible — the cap is
+   * a speed bump against a shared classroom, not a bank vault. Say so rather
+   * than pretending otherwise.
+   */
+  const CAP_KEY = 'cl_ai_day';
+  const CAP_PER_DAY = 40;
+
+  function usingDefaultKey() {
+    return !State.key && !!(CL.ai && CL.ai.hasDefault && CL.ai.hasDefault());
+  }
+
+  function signedIn() {
+    /* accounts.js keeps its state as CL.accounts.S.state. An earlier version
+       of this function read CL.accounts.state, which does not exist, and the
+       try/catch-shaped guard made it return false forever — a signed-in
+       student would have been told to sign in. Check both homes. */
+    const fromAccounts = CL.accounts && CL.accounts.S && CL.accounts.S.state;
+    if (fromAccounts && fromAccounts.user && fromAccounts.user.uid) return true;
+    const fromAuth = CL.auth && CL.auth.state;
+    return !!(fromAuth && fromAuth.user && fromAuth.user.uid);
+  }
+
+  function today() { return new Date().toISOString().slice(0, 10); }
+
+  function capRead() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(CAP_KEY) || '{}');
+      return raw && raw.day === today() ? raw : { day: today(), used: 0 };
+    } catch (e) { return { day: today(), used: 0 }; }
+  }
+
+  function capLeft() {
+    const c = capRead();
+    return Math.max(0, CAP_PER_DAY - (c.used || 0));
+  }
+
+  /* Why the shared key cannot be spent right now, or '' when it can.
+     PURE: no UI, no counters. Reading the answer must never open a dialog —
+     the tutor asks this at boot just to word its empty state, and an earlier
+     version called spendAi() there, which threw the sign-in sheet open on
+     top of the simulator the moment the page loaded. */
+  function aiBlocked() {
+    if (!usingDefaultKey()) return '';
+    if (!signedIn()) return 'signin';
+    if (capLeft() <= 0) return 'cap';
+    return '';
+  }
+
+  /* Called only when the built-in key will actually be spent. Returns true
+     when the call may proceed; otherwise it has already told the student
+     exactly what to do next. */
+  function spendAi(action) {
+    const why = aiBlocked();
+    if (!why) {
+      if (!usingDefaultKey()) return true;       /* their key, their quota */
+      const c = capRead();
+      c.used = (c.used || 0) + 1;
+      try { localStorage.setItem(CAP_KEY, JSON.stringify(c)); } catch (e) {}
+      console.log('[AI] ' + action + ' — shared key use ' + c.used + '/' + CAP_PER_DAY + ' today');
+      return true;
+    }
+    if (why === 'signin') {
+      status('Sign in to use the shared AI key — or add your own key to skip this', 'warn');
+      toast('AI needs an account, or paste your own key');
+      if (CL.accounts && CL.accounts.openSheet) CL.accounts.openSheet('signin');
+      return false;
+    }
+    status('Today’s ' + CAP_PER_DAY + ' shared AI uses are gone. Add your own key for unlimited use.', 'warn');
+    toast('Daily limit reached — paste your own key to continue');
+    openKeyRow();
+    return false;
+  }
+
   /* --------------------------- recognition ------------------------------ */
-  /* The deployed site has no server, so the browser calls the model directly
-   * with the student's own key. No key -> gentle nudge to the library. */
+  /* The deployed site has no server, so the browser calls the model directly.
+   * The student's own key wins; otherwise the built-in key is used, which
+   * needs an account (spendAi decides). No key at all -> the library. */
   async function recognise(dataUrl, hint) {
-    if (!State.key) {
+    if (!State.key && !spendAi('photo')) { offlineFallback(hint); return; }
+    if (!CL.ai.resolveKey(State.key)) {
       status('Add your Google Gemini key above to read photos', 'warn');
       toast('“Use my key” → paste a Gemini key → Save');
       openKeyRow();
@@ -292,12 +386,15 @@
   async function readFromText(text) {
     const hit = CL.library.match(text);
     if (hit) { loadLibrary(hit.id); status('Matched “' + hit.title + '” from the library', 'ok'); return; }
-    if (!State.key) {
-      status('No library match. Add a Gemini key to build it with AI.', 'warn');
+    if (!CL.ai.resolveKey(State.key)) {
+      status('No library match. Add a Google Gemini key to build it with AI.', 'warn');
       openKeyRow();
       return;
     }
-    const beat = heartbeat('Asking ' + CL.ai.providerName(CL.ai.providerOf(State.key)) + ' to build it');
+    if (!State.key && !spendAi('describe')) return;
+    const usingKey = CL.ai.resolveKey(State.key);
+    const beat = heartbeat('Asking ' + CL.ai.providerName(CL.ai.providerOf(usingKey)) +
+      (usingKey === State.key ? ' to build it' : ' to build it (shared key)'));
     setBusy(true);
     try {
       const j = await CL.ai.generate(text, State.key);
@@ -985,11 +1082,12 @@
   /* Ask the AI for a deeper, circuit-specific walkthrough. */
   async function deepExplain() {
     if (!State.circuit) return;
-    if (!State.key) {
-      toast('“Use my key” → paste a Gemini key → Save');
+    if (!CL.ai.resolveKey(State.key)) {
+      toast('Add a Google Gemini key to get deeper explanations');
       openKeyRow();
       return;
     }
+    if (!State.key && !spendAi('deep explain')) return;
     const btn = $('#deepBtn');
     const was = btn.textContent;
     btn.textContent = 'Thinking…';
@@ -1000,7 +1098,7 @@
         topic: State.topic,
         circuit: State.circuit,
         operatingPoint: State.reading ? { nodeV: State.reading.nodeV, currents: State.reading.currents } : null
-      }, State.key);
+      }, State.key, { depth: 'deep' });
       State.explanation = j.explanation;
       drawExplanation();
       $('#explainSrc').textContent = 'from the AI · ' + (j.provider || '');
@@ -1055,6 +1153,35 @@
   }
   function elapsed() { return beatStart ? ((Date.now() - beatStart) / 1000) : 0; }
 
+  /* One line under the search box that answers "what will my next AI click
+     spend?" — their key, the shared key with today's count, or nothing yet.
+     Silent guessing about which key pays is how quotas surprise people. */
+  function paintAiState() {
+    const el = $('#aiState');
+    if (!el) return;
+    if (State.key) {
+      const p = CL.ai.providerOf(State.key);
+      el.textContent = 'Using your own ' + CL.ai.providerName(p) + ' key on this device. ' +
+        'The library below still works without it.';
+      el.style.color = 'var(--ink-3)';
+      return;
+    }
+    if (CL.ai.hasDefault()) {
+      if (!signedIn()) {
+        el.textContent = 'AI features need an account, or paste your own key. Simulating from the library needs neither.';
+        el.style.color = 'var(--amber)';
+        return;
+      }
+      el.textContent = 'Using the shared AI key — ' + capLeft() + ' of ' + CAP_PER_DAY +
+        ' uses left today. Add your own key for unlimited use.';
+      el.style.color = 'var(--ink-3)';
+      return;
+    }
+    el.textContent = 'No AI key configured. Add your own key to read photos and describe circuits; ' +
+      'the library below still works fully.';
+    el.style.color = 'var(--ink-3)';
+  }
+
   function status(msg, kind) {
     const el = $('#status');
     if (!el) return;
@@ -1108,6 +1235,9 @@
 
   CL.ui = { boot, downloadSvgAsPng, State, adopt: adoptForTest,
     shrinkImage, heartbeat, stopHeartbeat,
+    /* Shared-key rules the tutor and any future caller must obey. */
+    spendAi, aiBlocked, capLeft: () => capLeft(), usingDefaultKey: () => usingDefaultKey(),
+    paintAiState,
     /* Open a record straight from the saved store (accounts.openSaved). */
     loadSaved(rec) {
       if (!rec || !rec.circuit) return;
