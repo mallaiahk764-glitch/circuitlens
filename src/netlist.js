@@ -187,6 +187,53 @@
    * each part gets its own lane. Bodies land on a strict grid, which is also
    * exactly how the 3D board wants them.
    */
+  /* ---- multi-terminal devices -------------------------------------------
+   *
+   * A resistor is an edge between two nets, which is why the layout can treat
+   * parts as lanes in a channel. A transistor is not: it is one body with three
+   * terminals, and an op-amp has four or five. These used to be skipped
+   * entirely (`if (c.type === 'bjt' || c.type === 'opamp') continue;`), so they
+   * were never placed: ce-amp drew a supply and two resistors into nowhere with
+   * no transistor at all, and its collector and base nets ended at no copper.
+   *
+   * They get their own placement pass instead. The body goes at the centroid of
+   * its terminals; each terminal then has a real pin on a real body, so the
+   * copper router and the electron layer do not need to know these parts are
+   * special.
+   */
+  const TERMINALS = {
+    bjt: ['c', 'b', 'e'],
+    opamp: ['in+', 'in-', 'out']
+  };
+
+  const PIN_ALIASES_LOCAL = {
+    c: ['c', 'collector', 'drain'],
+    b: ['b', 'base', 'gate'],
+    e: ['e', 'emitter', 'source'],
+    'in+': ['in+', 'inp', 'plus', 'noninverting', 'non-inverting', 'v+'],
+    'in-': ['in-', 'inn', 'minus', 'inverting', 'v-'],
+    out: ['out', 'output', 'o']
+  };
+
+  /* the net each terminal of a multi-terminal part sits on, using the same
+     aliases the solver accepts */
+  function terminalsOf(c) {
+    const names = TERMINALS[c.type];
+    if (!names) return null;
+    const out = [];
+    for (const t of names) {
+      const pn = c.pins || {};
+      let v;
+      for (const alias of (PIN_ALIASES_LOCAL[t] || [t])) {
+        if (pn[alias] !== undefined) { v = pn[alias]; break; }
+      }
+      if (v === undefined) v = c[t] || c.PIN0;
+      if (v === undefined) continue;
+      out.push({ role: t, net: v });
+    }
+    return out;
+  }
+
   function layoutNet(circuit, opts) {
     const CFG = Object.assign({ minCol: 150, maxCol: 260, rowH: 118, padX: 74, padY: 68, minW: 520, minH: 340 }, opts || {});
     const net = buildNetlist(circuit);
@@ -295,6 +342,93 @@
           p.x = (p.a.x + p.b.x) / 2; p.y = (p.a.y + p.b.y) / 2;
         }
       }
+    }
+
+    /* ---- place the multi-terminal devices ------------------------------
+     *
+     * They are not channel edges, so the lane loop above never saw them. Drop
+     * each one into the emptiest spot near the centroid of its terminals, then
+     * give it a direction so the 3D layer can draw a body and put a pad at
+     * every terminal. The terminals are spread along the body's long axis, which
+     * is what makes a transistor read as a transistor rather than a blob.
+     */
+    const multi = [];
+    for (const c of circuit.components || []) {
+      const terms = terminalsOf(c);
+      if (!terms || !terms.length) continue;
+      const pts = [];
+      for (const t of terms) {
+        const id = net.uf.find(t.net);
+        const q = pos[id];
+        if (q) pts.push(q);
+      }
+      if (!pts.length) continue;
+      let cx2 = 0, cy2 = 0;
+      for (const q of pts) { cx2 += q.x; cy2 += q.y; }
+      cx2 /= pts.length; cy2 /= pts.length;
+
+      /* Nudge off any existing body so the new part does not sit inside one,
+         and keep it inside the board: stepping +26,+26 without a bound walked
+         the ce-amp transistor off the right edge, so its emitter pin hung in
+         space past the last trace. */
+      let spot = { x: cx2, y: cy2 };
+      const MAXT = 24;
+      for (let tries = 0; tries < MAXT; tries++) {
+        let clash = null;
+        for (const q of placed) {
+          if (Math.hypot(q.x - spot.x, q.y - spot.y) < 96) { clash = q; break; }
+        }
+        if (!clash) break;
+        /* step around the clashing body in a widening spiral, staying in frame */
+        const ang = tries * 2.399963;                  /* golden angle */
+        const r = 26 * Math.sqrt(tries + 1);
+        /* `width`/`height` are the column-derived frame, available here; W/Hh
+           are the final extents and are not declared until later in this
+           function, so using them here was a temporal-dead-zone error that made
+           layoutNet throw and the caller silently fall back to the legacy
+           layout — the transistor was placed by code that never ran. */
+        spot = {
+          x: Math.max(CFG.padX, Math.min(width - CFG.padX, cx2 + Math.cos(ang) * r)),
+          y: Math.max(CFG.padY, Math.min(height - CFG.padY, cy2 + Math.sin(ang) * r))
+        };
+      }
+
+      /* three terminals stack along y; four or more spread along x */
+      const vertical = terms.length === 3;
+      const span = 54;
+      const half2 = span / 2;
+      const ux = vertical ? 0 : 1, uy = vertical ? 1 : 0;
+      const a = { x: spot.x - ux * half2, y: spot.y - uy * half2 };
+      const b = { x: spot.x + ux * half2, y: spot.y + uy * half2 };
+
+      /* every terminal gets its own point along the body */
+      const termPts = {};
+      terms.forEach((t, i) => {
+        const f = terms.length === 1 ? 0.5 : i / (terms.length - 1);
+        f === 0 || f === 1
+          ? (termPts[t.role] = f === 0 ? a : b)
+          : (termPts[t.role] = vertical
+              ? { x: a.x, y: a.y + (b.y - a.y) * f }
+              : { x: a.x + (b.x - a.x) * f, y: a.y });
+      });
+
+      const firstNet = net.uf.find(terms[0].net);
+      const lastNet = net.uf.find(terms[terms.length - 1].net);
+      const termNet = {};
+      for (const t of terms) termNet[t.role] = net.uf.find(t.net);
+      const rec = {
+        c,
+        a, b,
+        vertical,
+        leadA: pos[firstNet] || a,
+        leadB: pos[lastNet] || b,
+        na: firstNet, nb: lastNet,
+        u: 0.5, x: spot.x, y: spot.y,
+        multi: true,
+        termPts, termNet
+      };
+      placed.push(rec);
+      multi.push(rec);
     }
 
     /* No two bodies may overlap.
