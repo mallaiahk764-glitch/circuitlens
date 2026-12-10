@@ -1,0 +1,567 @@
+/* Client-side AI layer.
+ *
+ * The site ships as a single HTML file with no server, so the browser talks to
+ * the model directly using the student's own key (never sent anywhere else).
+ *
+ *   provider(key):  AIza...      -> gemini
+ *                   sk-ant-...   -> anthropic
+ *                   gsk_...      -> groq (not vision-capable, reuse chat only)
+ *                   otherwise    -> openai
+ *
+ * Exposes: CL.ai.read(imageDataUrl, hint)  -> {ok, circuit, title, topic, explanation, provider}
+ *          CL.ai.explain(ctx)             -> {ok, explanation, provider}
+ */
+(function (root) {
+  var CL = root.CL = root.CL || {};
+
+  var SCHEMA_HINT = [
+    'You convert a photo of a textbook circuit diagram into a strict JSON netlist.',
+    'Return ONLY JSON, no prose, no markdown fences, matching exactly this shape:',
+    '{',
+    '  "title": "short name of the circuit, e.g. Half-wave rectifier",',
+    '  "topic": "the textbook topic this figure illustrates",',
+    '  "components": [',
+    '    { "id": "R1", "type": "resistor", "from": "n1", "to": "n2", "value": 1000 }',
+    '  ],',
+    '  "notes": "one sentence on what the circuit does",',
+    '  "explanation": {',
+    '    "working": ["3-6 ordered sentences explaining how it works, in simple student language"],',
+    '    "keyPoints": ["3-5 short bullet facts worth remembering"],',
+    '    "equations": ["2-4 key formulas as plain text, e.g. Vout = Vin * R2/(R1+R2)"]',
+    '  }',
+    '}',
+    '',
+    'COMPONENT TYPES (use exactly one of these strings):',
+    '  resistor   {from,to,value}                      ohms',
+    '  capacitor  {from,to,value}                      farads',
+    '  inductor   {from,to,value}                      henries',
+    '  diode      {from,to}',
+    '  led        {from,to,color}',
+    '  zener      {from,to,vbr}                        vbr = breakdown volts',
+    '  bjt        {pins:{c,b,e}, polarity:"npn"|"pnp", beta}',
+    '  opamp      {pins:{"in+","in-","out"}, vcc, vee, gain}',
+    '  vsource    {from,to,value,wave:"dc"|"sine"|"square",amp,freq}',
+    '  isource    {from,to,value}',
+    '  switch     {from,to}',
+    '  bulb       {from,to,value}',
+    '  pot        {from,to,value}',
+    '',
+    'RULES',
+    '- Node names: use "gnd" for the earthed/negative rail. Use readable names (vin, vout, base, collector, ac_in).',
+    '- Read the values printed on the diagram where visible. Convert suffixes to plain numbers: 4k7 -> 4700, 10uF -> 0.00001, 0.5mH -> 0.0005, 2.2meg -> 2200000.',
+    '- If a value is unreadable, choose the standard value that makes the circuit work as drawn.',
+    '- Every component must connect to two valid nodes. Never invent a component that is not in the image.',
+    '- Always include a vsource (or isource) that powers the circuit.',
+    '- A battery, a cell, or a plain voltage like "5 V" / "12V" is wave:"dc". Use wave:"sine" ONLY when the symbol is an AC source: a circle with a sine wave inside, or a "~" / "VAC" / "50 Hz" marking. Never invent an AC waveform for a DC supply.',
+    '- If the image is not a circuit diagram at all, return {"error":"not a circuit"}.'
+  ].join('\n');
+
+  var TEXT_HINT = [
+    'You build a strict JSON netlist for the circuit a student describes.',
+    'Return ONLY JSON with the same shape and component types as a photo conversion:',
+    '{ "title": "...", "topic": "...", "components": [ ... ],',
+    '  "notes": "...", "explanation": {"working":["..."],"keyPoints":["..."],"equations":["..."]} }',
+    '',
+    'Use conventional textbook values that make the circuit work.',
+    'Always include a vsource powering it. Use "gnd" for the negative rail.',
+    'If the description is not a circuit, return {"error":"not a circuit"}.'
+  ].join('\n');
+
+  var EXPLAIN_HINT = [
+    'You are a patient electronics tutor. Explain the circuit below to a first-year student.',
+    'Return ONLY JSON:',
+    '{"working":["4-7 ordered sentences"],"keyPoints":["3-6 bullets"],"equations":["2-4 formulas"],"analogy":"one everyday analogy","tip":"one exam or practical tip"}',
+    'Ground the numbers in the solver output when it is given. No markdown fences.'
+  ].join('\n');
+
+  /* ------------------------------- utils -------------------------------- */
+  /* Keys get pasted with invisible junk all the time (zero-width spaces, non-breaking
+     spaces from a web page, smart quotes, a stray trailing dot). Strip it before use. */
+  function cleanKey(key) {
+    if (!key) return '';
+    var k = String(key).replace(/[\u200B-\u200D\u2060\uFEFF\u00A0\u2028\u2029\u2018\u2019\u201C\u201D]/g, '');
+    for (var i = 0; i < 6; i++) {
+      var before = k;
+      k = k.replace(/^\s+|\s+$/g, '');
+      k = k.replace(/^['"`<>()[\],;.]+|['"`<>()[\],;.]+$/g, '');
+      if (k === before) break;
+    }
+    return k;
+  }
+
+  /* Never refuse a key on its prefix. Google now issues AQ.Ab8… keys as well as AIza…,
+     and unknown/enterprise formats exist for every provider. Route by what we can
+     recognise, and let the provider itself reject a bad key with its own message. */
+  function providerOf(key) {
+    var k = cleanKey(key);
+    if (!k) return '';
+    if (/^sk-ant-/i.test(k)) return 'anthropic';
+    if (/^gsk_/i.test(k)) return 'groq';
+    if (/^AIza[0-9A-Za-z_\-]{20,}$/.test(k)) return 'gemini';
+    if (/^AQ\.[0-9A-Za-z_\-\.]{20,}$/.test(k)) return 'gemini';
+    if (/^sk-(proj-|svcacct-|admin-)?[0-9A-Za-z_\-]{16,}$/.test(k)) return 'openai';
+    /* Anything else: treat as a Google key, which is the flow the UI asks for. */
+    return 'gemini';
+  }
+
+  function providerName(p) {
+    return { gemini: 'Google Gemini', openai: 'OpenAI', anthropic: 'Claude', groq: 'Groq' }[p] || p || 'AI';
+  }
+
+  function extractJson(text) {
+    if (!text) return null;
+    var t = String(text).trim();
+    var fence = t.match(/```(?:json)?\s*([\s\S]*?)```/);
+    if (fence) t = fence[1].trim();
+    var first = t.indexOf('{'), last = t.lastIndexOf('}');
+    if (first < 0 || last <= first) return null;
+    var slice = t.slice(first, last + 1);
+    try { return JSON.parse(slice); } catch (e) {
+      try { return JSON.parse(slice.replace(/,\s*([}\]])/g, '$1')); } catch (e2) { return null; }
+    }
+  }
+
+  function arr(v) {
+    if (!v) return [];
+    if (typeof v === 'string') return [v].filter(Boolean);
+    return v.filter(function (x) { return typeof x === 'string' && x.trim(); })
+      .map(function (x) { return x.trim(); }).slice(0, 8);
+  }
+
+  function num(v, dflt) {
+    if (v === undefined || v === null || v === '') return dflt;
+    if (typeof v === 'number') return isFinite(v) ? v : dflt;
+    var s = String(v).trim().toLowerCase();
+    s = s.replace(/[ΩΩ]/g, '');
+    s = s.replace(/^[a-z_]+\s*=?\s*/, '');
+    s = s.replace(/(ohms?|hz|volts?|amps?)$/, '');
+    s = s.replace(/[vafh]$/, '');
+    if (!s) return dflt;
+    var m = s.match(/^(-?\d+(?:\.\d+)?)\s*(meg|k|m|u|µ|n|p)(\d+)$/);
+    if (m) {
+      var mu = { meg: 1e6, k: 1e3, m: 1e-3, u: 1e-6, 'µ': 1e-6, n: 1e-9, p: 1e-12 };
+      return parseFloat(m[1] + '.' + m[3]) * (mu[m[2]] || 1);
+    }
+    m = s.match(/^(-?\d+(?:\.\d+)?(?:e[+-]?\d+)?)\s*(meg|k|m|u|µ|n|p)?$/);
+    if (m) {
+      var mu2 = { meg: 1e6, k: 1e3, m: 1e-3, u: 1e-6, 'µ': 1e-6, n: 1e-9, p: 1e-12 };
+      return parseFloat(m[1]) * (mu2[m[2]] || 1);
+    }
+    m = s.match(/^(-?\d+(?:\.\d+)?(?:e[+-]?\d+)?)/);
+    if (m) { var x = parseFloat(m[1]); return isFinite(x) ? x : dflt; }
+    return dflt;
+  }
+
+  /* Repair a model netlist so the solver never sees junk. */
+  var ALIAS = {
+    r: 'resistor', res: 'resistor', c: 'capacitor', cap: 'capacitor', l: 'inductor', ind: 'inductor',
+    v: 'vsource', voltage_source: 'vsource', battery: 'vsource', dc_source: 'vsource', source: 'vsource',
+    vs: 'vsource', vdc: 'vsource', vac: 'vsource',
+    i: 'isource', current_source: 'isource', is: 'isource',
+    d: 'diode', transistor: 'bjt', npn: 'bjt', pnp: 'bjt', q: 'bjt', bipolar: 'bjt',
+    op_amp: 'opamp', 'op-amp': 'opamp', opamp_ic: 'opamp', aop: 'opamp', amp: 'opamp',
+    sw: 'switch', lamp: 'bulb', light: 'bulb', led_diode: 'led', zener_diode: 'zener',
+    potentiometer: 'pot', vr: 'pot', rheostat: 'pot'
+  };
+  var ALLOWED = ['resistor', 'capacitor', 'inductor', 'diode', 'led', 'zener',
+    'bjt', 'opamp', 'vsource', 'isource', 'switch', 'bulb', 'pot'];
+
+  function sanitise(spec) {
+    if (!spec || typeof spec !== 'object') return { error: 'empty response' };
+    if (spec.error) return { error: String(spec.error) };
+    var comps = [], seen = {}, n = 0;
+
+    (spec.components || []).forEach(function (raw) {
+      if (!raw || typeof raw !== 'object') return;
+      var type = String(raw.type || '').toLowerCase().trim();
+      if (ALIAS[type]) type = ALIAS[type];
+      if (ALLOWED.indexOf(type) < 0) return;
+
+      var id = String(raw.id || '').replace(/[^A-Za-z0-9_]/g, '').slice(0, 12);
+      if (!id) id = type.slice(0, 2).toUpperCase() + (++n);
+      var base = id, k = 1;
+      while (seen[id]) { id = base + (++k); }
+      seen[id] = 1;
+
+      var c = { id: id, type: type };
+
+      if (type === 'bjt' || type === 'opamp') {
+        var pins = {}, src = raw.pins || {};
+        for (var key in src) { if (src[key] != null) pins[key] = String(src[key]).trim(); }
+        if (type === 'bjt') {
+          c.pins = {
+            c: pins.c || pins.collector || raw.c || raw.collector || 'nc',
+            b: pins.b || pins.base || raw.b || raw.base || 'nb',
+            e: pins.e || pins.emitter || raw.e || raw.emitter || 'ne'
+          };
+          c.polarity = String(raw.polarity || '').toLowerCase() === 'pnp' ? 'pnp' : 'npn';
+          c.beta = num(raw.beta !== undefined ? raw.beta : raw.hfe, 100);
+          c.is = num(raw.is, 1e-15);
+        } else {
+          c.pins = {
+            'in+': pins['in+'] || pins.plus || pins.nonInverting || pins.noninverting || raw['in+'] || 'nplus',
+            'in-': pins['in-'] || pins.minus || pins.inverting || raw['in-'] || 'nminus',
+            out: pins.out || pins.output || raw.out || 'nout'
+          };
+          c.vcc = num(pins.vcc || raw.vcc, 15);
+          if (raw.vee !== undefined) c.vee = num(raw.vee, -15);
+          c.gain = num(raw.gain, 1e5);
+        }
+      } else {
+        var from = String(raw.from || raw.plus || raw['in'] || raw.a || raw.positive || '').trim();
+        var to = String(raw.to || raw.minus || raw['out'] || raw.b || raw.negative || '').trim();
+        if (!from || !to || from === to) return;
+        c.from = from; c.to = to;
+
+        if (type === 'vsource' || type === 'isource') {
+          var w = String(raw.wave || raw.waveform || 'dc').toLowerCase();
+          if (['sine', 'sin', 'ac'].indexOf(w) >= 0) w = 'sine';
+          else if (['square', 'pulse', 'pwm'].indexOf(w) >= 0) w = 'square';
+          else w = 'dc';
+          var v = num(raw.value !== undefined ? raw.value : raw.amp, type === 'isource' ? 0.001 : 5);
+          c.wave = w;
+          c.value = v;
+          c.amp = num(raw.amp !== undefined ? raw.amp : v, v);
+          c.freq = num(raw.freq !== undefined ? raw.freq : raw.frequency, 50);
+          c.offset = num(raw.offset, 0);
+          c.duty = num(raw.duty, 0.5);
+        } else if (type === 'zener') {
+          c.vbr = num(raw.vbr !== undefined ? raw.vbr : raw.vz, 5.1);
+          c.n = num(raw.n, 1.05);
+          c.is = num(raw.is, 1e-14);
+          c.rs = num(raw.rs, 0.5);
+        } else if (type === 'diode' || type === 'led') {
+          c.n = num(raw.n, type === 'led' ? 1.8 : 1.05);
+          c.is = num(raw.is, type === 'led' ? 1e-21 : 1e-14);
+          c.rs = num(raw.rs, type === 'led' ? 8 : 0.5);
+          if (raw.color) c.color = String(raw.color).slice(0, 12);
+        } else if (type === 'switch') {
+          c.pressed = raw.pressed !== undefined ? !!raw.pressed : true;
+          c.ron = num(raw.ron, 0.05);
+        } else {
+          c.value = num(raw.value !== undefined ? raw.value : raw.ohm, 1000);
+        }
+      }
+      comps.push(c);
+    });
+
+    if (!comps.length) return { error: 'no usable components found' };
+
+    return {
+      title: String(spec.title || 'Recognised circuit').slice(0, 90),
+      topic: String(spec.topic || '').slice(0, 120),
+      notes: String(spec.notes || '').slice(0, 400),
+      circuit: { components: comps },
+      explanation: {
+        working: arr(spec.explanation && spec.explanation.working),
+        keyPoints: arr(spec.explanation && spec.explanation.keyPoints),
+        equations: arr(spec.explanation && spec.explanation.equations),
+        analogy: spec.explanation && spec.explanation.analogy ? String(spec.explanation.analogy).slice(0, 400) : '',
+        tip: spec.explanation && spec.explanation.tip ? String(spec.explanation.tip).slice(0, 400) : ''
+      }
+    };
+  }
+
+  /* ----------------------------- providers ------------------------------ */
+  function stripDataUrl(dataUrl) {
+    var m = /^data:([^;]+);base64,(.*)$/.exec(dataUrl || '');
+    if (!m) return { mime: 'image/jpeg', b64: String(dataUrl || '').split(',')[1] || '' };
+    return { mime: m[1], b64: m[2] };
+  }
+
+  function post(url, body, headers) {
+    return fetch(url, {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json' }, headers || {}),
+      body: JSON.stringify(body)
+    }).then(function (r) {
+      return r.text().then(function (t) {
+        if (!r.ok) {
+          var msg = t.slice(0, 300);
+          try { var j = JSON.parse(t); msg = (j.error && (j.error.message || j.error)) || msg; } catch (e) {}
+          var err = new Error(r.status + ' ' + msg);
+          err.status = r.status;
+          throw err;
+        }
+        try { return JSON.parse(t); } catch (e) { return { raw: t }; }
+      });
+    });
+  }
+
+  /* Google retires and renames models constantly (1.5 and 2.0 are gone; 2.5 is
+     deprecated and restricted for new keys). So never hardcode a list: ask the
+     key what it can use, rank the answers, and remember whichever one works. */
+  var GEMINI_PREF = [
+    'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash', 'gemini-3.5-flash-lite',
+    'gemini-flash-latest', 'gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-2.0-flash'
+  ];
+  var MODEL_SKIP = /(tts|image|audio|native|live|computer-use|embedding|aqa|imagen|veo|gemma|learnlm)/i;
+  var CACHE_KEY = 'cl_model_gemini';
+
+  function cachedModel() { try { return localStorage.getItem(CACHE_KEY) || ''; } catch (e) { return ''; } }
+  function rememberModel(m) { try { localStorage.setItem(CACHE_KEY, m); } catch (e) {} }
+
+  function rankModels(names) {
+    function score(n) {
+      var s = 0;
+      if (/flash-lite/i.test(n)) s += 36;
+      else if (/flash/i.test(n)) s += 40;
+      else if (/pro/i.test(n)) s += 8;
+      if (/^gemini-4/i.test(n)) s += 15;
+      if (/^gemini-3\.8/i.test(n)) s += 13;
+      if (/^gemini-3\.7/i.test(n)) s += 12;
+      if (/^gemini-3\.6/i.test(n)) s += 11;
+      if (/^gemini-3\.5/i.test(n)) s += 10;
+      if (/^gemini-3(?!\.)/i.test(n)) s += 9;
+      if (/^gemini-2\.5/i.test(n)) s += 3;
+      if (/-latest$/i.test(n)) s += 6;
+      if (/preview|exp\b|-exp-|experimental/i.test(n)) s -= 8;
+      return s;
+    }
+    return names.slice().sort(function (a, b) { return score(b) - score(a); });
+  }
+
+  /* GET /v1beta/models — returns the model ids this key may call with generateContent. */
+  function listModels(key) {
+    var url = 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=' + encodeURIComponent(key);
+    return fetch(url).then(function (r) {
+      return r.text().then(function (t) {
+        if (!r.ok) {
+          var msg = t.slice(0, 200);
+          try { var j = JSON.parse(t); msg = (j.error && (j.error.message || j.error)) || msg; } catch (e) {}
+          var err = new Error(r.status + ' ' + msg); err.status = r.status; throw err;
+        }
+        var d = {}; try { d = JSON.parse(t); } catch (e) { return []; }
+        var out = [];
+        (d.models || []).forEach(function (m) {
+          var name = String(m.name || '').replace(/^models\//, '');
+          var methods = m.supportedGenerationMethods || [];
+          if (!name || methods.indexOf('generateContent') < 0) return;
+          if (MODEL_SKIP.test(name)) return;
+          out.push(name);
+        });
+        return rankModels(out);
+      });
+    });
+  }
+
+  function candidatesFrom(listed) {
+    var seen = {}, out = [];
+    [cachedModel()].concat(GEMINI_PREF, listed || []).forEach(function (m) {
+      if (!m || seen[m]) return;
+      seen[m] = 1; out.push(m);
+    });
+    return out;
+  }
+
+  function geminiBody(parts, bare) {
+    var body = { contents: [{ parts: parts }] };
+    if (!bare) {
+      /* Newer models reject sampling parameters; try with them, retry bare on 400. */
+      body.generationConfig = { temperature: 0.15, responseMimeType: 'application/json', maxOutputTokens: 4096 };
+    }
+    return body;
+  }
+
+  function geminiOnce(key, model, parts, bare) {
+    var url = 'https://generativelanguage.googleapis.com/v1beta/models/' + model +
+      ':generateContent?key=' + encodeURIComponent(key);
+    return post(url, geminiBody(parts, bare)).then(function (d) {
+      var text = ((d.candidates && d.candidates[0] && d.candidates[0].content && d.candidates[0].content.parts) || [])
+        .map(function (p) { return p.text || ''; }).join('');
+      if (!text) {
+        var fr = (d.candidates && d.candidates[0] && d.candidates[0].finishReason) || '';
+        if (fr && fr !== 'STOP') throw new Error('model stopped early (' + fr.toLowerCase() + ')');
+      }
+      return { text: text, provider: 'gemini', model: model };
+    });
+  }
+
+  function gemini(key, parts, opts) {
+    var plain = !!(opts && opts.json === false);
+    var tried = [], lastErr = null, stopAll = false;
+
+    function attemptOver(models) {
+      var i = 0;
+      function next() {
+        if (i >= models.length) {
+          if (lastErr) {
+            var e = new Error(lastErr.message);
+            e.status = lastErr.status;
+            e.tried = tried;
+            throw e;
+          }
+          throw new Error('no usable Gemini model found for this key');
+        }
+        var model = models[i++];
+        tried.push(model);
+        return geminiOnce(key, model, parts, plain).catch(function (e) {
+          var msg = String((e && e.message) || e);
+          var st = e && e.status;
+          /* A rejected key or disabled API will never work on another model — stop. */
+          if (/API_KEY_INVALID|API key not valid|PERMISSION_DENIED|SERVICE_DISABLED|is not enabled/i.test(msg)) {
+            stopAll = true; throw e;
+          }
+          /* Model rejected our request shape (newer models drop sampling params): retry bare. */
+          if (st === 400 && /generationConfig|temperature|responseMimeType|thinking|Invalid JSON payload|Unknown name|unsupported/i.test(msg)) {
+            return geminiOnce(key, model, parts, true).then(function (d) {
+              return d;
+            }).catch(function (e2) {
+              lastErr = e2;
+              return next();
+            });
+          }
+          lastErr = e;
+          return next();
+        }).then(function (d) {
+          if (d && d.model) rememberModel(d.model);
+          return d;
+        });
+      }
+      return next();
+    }
+
+    /* First pass with the preferred list, then widen to whatever ListModels reports. */
+    return attemptOver(candidatesFrom(null)).catch(function (e) {
+      if (stopAll) throw e;
+      return listModels(key).catch(function () { return []; }).then(function (listed) {
+        if (!listed.length) throw e;
+        var wider = candidatesFrom(listed).filter(function (m) { return tried.indexOf(m) < 0; });
+        if (!wider.length) throw e;
+        return attemptOver(wider);
+      });
+    });
+  }
+
+  function openai(key, partsText, dataUrl, opts) {
+    var content = [{ type: 'text', text: partsText }];
+    if (dataUrl) content.push({ type: 'image_url', image_url: { url: dataUrl } });
+    return post('https://api.openai.com/v1/chat/completions', {
+      model: 'gpt-4o-mini',
+      temperature: 0.15,
+      response_format: (opts && opts.json === false) ? undefined : { type: 'json_object' },
+      messages: [{ role: 'user', content: content }]
+    }, { Authorization: 'Bearer ' + key }).then(function (d) {
+      var text = (d.choices && d.choices[0] && d.choices[0].message && d.choices[0].message.content) || '';
+      return { text: text, provider: 'openai', model: 'gpt-4o-mini' };
+    });
+  }
+
+  function anthropic(key, partsText, dataUrl) {
+    var content = [];
+    if (dataUrl) {
+      var im = stripDataUrl(dataUrl);
+      content.push({ type: 'image', source: { type: 'base64', media_type: im.mime, data: im.b64 } });
+    }
+    content.push({ type: 'text', text: partsText });
+    return post('https://api.anthropic.com/v1/messages', {
+      model: 'claude-sonnet-4-5',
+      max_tokens: 4096,
+      messages: [{ role: 'user', content: content }]
+    }, {
+      'x-api-key': key,
+      'anthropic-version': '2023-06-01',
+      'anthropic-dangerous-direct-browser-access': 'true'
+    }).then(function (d) {
+      var text = (d.content || []).map(function (c) { return c.text || ''; }).join('');
+      return { text: text, provider: 'anthropic', model: 'claude-sonnet-4-5' };
+    });
+  }
+
+  function complete(key, prompt, dataUrl, opts) {
+    key = cleanKey(key);
+    var p = providerOf(key);
+    if (p === 'gemini') {
+      var parts = [{ text: prompt }];
+      if (dataUrl) {
+        var im = stripDataUrl(dataUrl);
+        parts.push({ inline_data: { mime_type: im.mime, data: im.b64 } });
+      }
+      return gemini(key, parts, opts);
+    }
+    if (p === 'anthropic') return anthropic(key, prompt, dataUrl);
+    if (p === 'openai') return openai(key, prompt, dataUrl, opts);
+    return Promise.reject(new Error(
+      'That key was not usable. Paste a Google Gemini key (starts with AIza) and press Save again.'
+    ));
+  }
+
+  /* ------------------------------ public -------------------------------- */
+  /* One tiny real call, so the student sees the provider's own answer. */
+  function test(key) {
+    var k = cleanKey(key);
+    var p = providerOf(k);
+    if (!k) return Promise.reject(new Error('no key entered'));
+    var prompt = 'Reply with exactly the two words: key ok';
+    return complete(k, prompt, null, { json: false }).then(function (out) {
+      return { ok: true, provider: providerName(out.provider), model: out.model || '', text: String(out.text || '').slice(0, 120) };
+    }).catch(function (e) {
+      var msg = String((e && e.message) || e);
+      if (/\b400\b|API_KEY_INVALID|API key not valid/i.test(msg)) msg = 'the provider rejected this key (invalid or wrong type)';
+      else if (/\b401\b|\b403\b|permission|unauthor/i.test(msg)) msg = 'the provider refused this key (permission / disabled API)';
+      else if (/\b429\b|quota|rate/i.test(msg)) msg = 'the key works but is over its quota or rate limit';
+      var err = new Error(msg);
+      err.provider = providerName(p);
+      throw err;
+    });
+  }
+
+  function read(imageDataUrl, hint, key) {
+    var prompt = SCHEMA_HINT + (hint ? '\nThe student adds this context: "' + hint + '"\n' : '');
+    return complete(key, prompt, imageDataUrl).then(function (out) {
+      var spec = extractJson(out.text);
+      if (!spec) throw new Error('the model did not return a circuit');
+      var clean = sanitise(spec);
+      if (clean.error) throw new Error(clean.error === 'not a circuit'
+        ? 'that photo does not look like a circuit diagram'
+        : clean.error);
+      clean.provider = providerName(out.provider);
+      clean.ok = true;
+      return clean;
+    });
+  }
+
+  function generate(description, key) {
+    var prompt = TEXT_HINT + '\n\nThe student describes: "' + description + '"\n';
+    return complete(key, prompt).then(function (out) {
+      var spec = extractJson(out.text);
+      if (!spec) throw new Error('the model did not return a circuit');
+      var clean = sanitise(spec);
+      if (clean.error) throw new Error(clean.error);
+      clean.provider = providerName(out.provider);
+      clean.ok = true;
+      return clean;
+    });
+  }
+
+  function explain(ctx, key) {
+    var prompt = EXPLAIN_HINT + '\n\n' + JSON.stringify(ctx, null, 1);
+    return complete(key, prompt).then(function (out) {
+      var spec = extractJson(out.text);
+      if (!spec) throw new Error('the model did not return an explanation');
+      return {
+        ok: true,
+        provider: providerName(out.provider),
+        explanation: {
+          working: arr(spec.working),
+          keyPoints: arr(spec.keyPoints),
+          equations: arr(spec.equations),
+          analogy: spec.analogy ? String(spec.analogy).slice(0, 400) : '',
+          tip: spec.tip ? String(spec.tip).slice(0, 400) : ''
+        }
+      };
+    });
+  }
+
+  CL.ai = {
+    providerOf: providerOf,
+    cleanKey: cleanKey,
+    providerName: providerName,
+    read: read,
+    generate: generate,
+    explain: explain,
+    test: test,
+    sanitise: sanitise,
+    extractJson: extractJson
+  };
+})(typeof window !== 'undefined' ? window : this);
