@@ -110,6 +110,52 @@
     return { gemini: 'Google Gemini', openai: 'OpenAI', anthropic: 'Claude', groq: 'Groq' }[p] || p || 'AI';
   }
 
+  /* ---------------------------- which key? ------------------------------
+   * The site ships with a default key so every online feature works before a
+   * student pastes anything. Visiting the page once does not commit anyone to
+   * it: a student's own key, when saved, always outranks the default.
+   *
+   * Precedence:
+   *   1. the student's own saved key (localStorage cl_key, or the one passed in)
+   *   2. cl_default_key, which ui.js fills from TWO sources in this order —
+   *      its own "Try the demo key" opt-in, then window.CL_DEFAULT_KEY
+   *      (the key the site is built with)
+   *   3. '' — which every caller already handles by explaining what to do.
+   *
+   * A key in the shipped page is readable by anyone; that is accepted and
+   * bounded by the sign-in gate and a per-account daily cap built in ui.js.
+   * The cap is what actually protects the quota — never rely on the key
+   * being hard to find.
+   */
+  var DEFAULT_KEY_SLOT = 'cl_default_key';
+
+  function defaultKey() {
+    try {
+      var mine = cleanKey(localStorage.getItem(DEFAULT_KEY_SLOT));
+      if (mine) return mine;
+    } catch (e) {}
+    try {
+      if (root.CL_DEFAULT_KEY) return cleanKey(root.CL_DEFAULT_KEY);
+    } catch (e) {}
+    return '';
+  }
+
+  function useKey(key) {
+    var k = cleanKey(key);
+    if (!k) return '';
+    if (providerOf(k) === 'groq') return '';   /* chat-only provider, cannot read photos */
+    return k;
+  }
+
+  /* The single funnel used by every online call. */
+  function resolveKey(key) {
+    var mine = useKey(key);
+    if (mine) return mine;
+    return useKey(defaultKey());
+  }
+
+  function hasDefault() { return !!resolveKey(''); }
+
   /* Pull a JSON object out of a model reply.
    *
    * Models do three things that broke the old version (which simply took the
@@ -476,6 +522,15 @@
     'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash', 'gemini-3.5-flash-lite',
     'gemini-flash-latest', 'gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-2.0-flash'
   ];
+  /* "Explain deeper" is an explicit ask for the better reasoning, so it gets
+     Pro first and falls back to Flash and then to whatever the key owns. */
+  var GEMINI_PREF_PRO = [
+    'gemini-3.8-pro', 'gemini-3.5-pro', 'gemini-pro-latest', 'gemini-2.5-pro', 'gemini-2.0-pro'
+  ].concat(GEMINI_PREF);
+  function prefFor(opts) {
+    var d = opts && opts.depth;
+    return (d === 'deep' || d === 'pro') ? GEMINI_PREF_PRO : GEMINI_PREF;
+  }
   var MODEL_SKIP = /(tts|image|audio|native|live|computer-use|embedding|aqa|imagen|veo|gemma|learnlm)/i;
   var CACHE_KEY = 'cl_model_gemini';
 
@@ -526,9 +581,13 @@
     });
   }
 
-  function candidatesFrom(listed) {
+  /* The cached model is only a hint for SPEED. It must not outrank an explicit
+     request: a Deep answer that silently used the cached Flash model would be
+     the wrong model with the right label. So the order is pref first, then the
+     cache, then whatever the key listed. */
+  function candidatesFrom(listed, pref) {
     var seen = {}, out = [];
-    [cachedModel()].concat(GEMINI_PREF, listed || []).forEach(function (m) {
+    (pref || GEMINI_PREF).concat([cachedModel()], listed || []).forEach(function (m) {
       if (!m || seen[m]) return;
       seen[m] = 1; out.push(m);
     });
@@ -575,6 +634,7 @@
 
   function gemini(key, parts, opts) {
     var plain = !!(opts && opts.json === false);
+    var pref = prefFor(opts);
     var tried = [], lastErr = null, stopAll = false;
 
     function attemptOver(models) {
@@ -627,11 +687,11 @@
     }
 
     /* First pass with the preferred list, then widen to whatever ListModels reports. */
-    return attemptOver(candidatesFrom(null)).catch(function (e) {
+    return attemptOver(candidatesFrom(null, pref)).catch(function (e) {
       if (stopAll) throw e;
       return listModels(key).catch(function () { return []; }).then(function (listed) {
         if (!listed.length) throw e;
-        var wider = candidatesFrom(listed).filter(function (m) { return tried.indexOf(m) < 0; });
+        var wider = candidatesFrom(listed, pref).filter(function (m) { return tried.indexOf(m) < 0; });
         if (!wider.length) throw e;
         return attemptOver(wider);
       });
@@ -674,7 +734,7 @@
   }
 
   function complete(key, prompt, dataUrl, opts) {
-    key = cleanKey(key);
+    key = resolveKey(key);
     var p = providerOf(key);
     if (p === 'gemini') {
       var parts = [{ text: prompt }];
@@ -797,8 +857,8 @@
    *              what the student just did in the simulator
    *   onText   : called with (piece, fullSoFar) for every streamed fragment
    * Resolves with { ok, text, provider, model }. */
-  function chat(question, messages, ctx, key, onText) {
-    key = cleanKey(key);
+  function chat(question, messages, ctx, key, onText, depth) {
+    key = resolveKey(key);
     var p = providerOf(key);
     if (!key) return Promise.reject(new Error('no API key'));
     var system = TUTOR_HINT + '\n\n' + JSON.stringify(ctx, null, 1).slice(0, 12000);
@@ -811,7 +871,7 @@
       var contents = history.map(function (m) {
         return { role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] };
       }).concat([{ role: 'user', parts: [{ text: question }] }]);
-      return geminiStream(key, system, contents, cb).then(function (out) {
+      return geminiStream(key, system, contents, cb, { depth: depth }).then(function (out) {
         if (out.model) rememberModel(out.model);
         return { ok: true, text: out.text, provider: 'gemini', model: out.model };
       });
@@ -846,8 +906,9 @@
   /* Gemini streams over streamGenerateContent; the model list retry logic is
      the same as the non-streaming path, but only the first usable model is
      tried with streaming (a tutor answer must start fast). */
-  function geminiStream(key, system, contents, onText) {
-    var models = candidatesFrom(null).slice(0, 3);
+  function geminiStream(key, system, contents, onText, opts) {
+    var pref = prefFor(opts);
+    var models = candidatesFrom(null, pref).slice(0, 3);
     var i = 0, triedAll = [], widened = false, lastErr = null;
     function attempt() {
       if (i >= models.length) {
@@ -864,7 +925,7 @@
         }
         widened = true;
         return listModels(key).catch(function () { return []; }).then(function (listed) {
-          var wider = candidatesFrom(listed).filter(function (m) { return triedAll.indexOf(m) < 0; });
+          var wider = candidatesFrom(listed, pref).filter(function (m) { return triedAll.indexOf(m) < 0; });
           if (!wider.length) {
             var err2 = new Error(lastErr ? lastErr.message : 'no usable Gemini model answered for streaming');
             err2.code = lastErr && lastErr.code;
@@ -941,6 +1002,7 @@
   /* ------------------------------ public -------------------------------- */
   /* One tiny real call, so the student sees the provider's own answer. */
   function test(key) {
+    key = resolveKey(key);
     var k = cleanKey(key);
     var p = providerOf(k);
     if (!k) return Promise.reject(new Error('no key entered'));
@@ -986,9 +1048,9 @@
     });
   }
 
-  function explain(ctx, key) {
+  function explain(ctx, key, opts) {
     var prompt = EXPLAIN_HINT + '\n\n' + JSON.stringify(ctx, null, 1);
-    return complete(key, prompt).then(function (out) {
+    return complete(key, prompt, null, opts).then(function (out) {
       var spec = extractJson(out.text);
       if (!spec) throw unusable(out, 'explanation');
       return {
@@ -1008,6 +1070,9 @@
   CL.ai = { scalar, num,
     providerOf: providerOf,
     cleanKey: cleanKey,
+    resolveKey: resolveKey,
+    defaultKey: defaultKey,
+    hasDefault: hasDefault,
     providerName: providerName,
     unusable: unusable,
     read: read,
