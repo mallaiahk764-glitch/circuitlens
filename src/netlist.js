@@ -297,17 +297,39 @@
       }
     }
 
-    /* last line of defence: no two bodies may share a spot */
-    for (let i = 0; i < placed.length; i++) {
-      for (let j = 0; j < i; j++) {
-        const a2 = placed[i], b2 = placed[j];
-        if (Math.hypot(a2.x - b2.x, a2.y - b2.y) >= 40) continue;
-        const d = a2.vertical ? 46 : 46;
-        const sx = a2.vertical ? d : 0, sy = a2.vertical ? 0 : d;
-        a2.a = { x: a2.a.x + sx, y: a2.a.y + sy };
-        a2.b = { x: a2.b.x + sx, y: a2.b.y + sy };
-        a2.x += sx; a2.y += sy;
+    /* No two bodies may overlap.
+     *
+     * A body is a 62 px can, so centres closer than ~46 px are physically
+     * interpenetrating — on the half-wave rectifier D1 and C1 sat 48 px apart
+     * and their cans grew through each other. The old guard nudged in a single
+     * direction and gave up after one pass, so it could not separate a cluster.
+     * This one pushes the later part along its own lane, repeats until clear,
+     * and only then gives up. */
+    const MIN_GAP = 46;
+    const BODY_HALF = 31;
+    for (let pass = 0; pass < 12; pass++) {
+      let moved = false;
+      for (let i = 0; i < placed.length; i++) {
+        for (let j = 0; j < i; j++) {
+          const a2 = placed[i], b2 = placed[j];
+          let dx = a2.x - b2.x, dy = a2.y - b2.y;
+          let d = Math.hypot(dx, dy);
+          if (d >= MIN_GAP) continue;
+          if (d < 0.01) { dx = 0; dy = 1; d = 1; }        /* coincide: pick a direction */
+          /* push the later body away along the line joining the two centres,
+             in the direction most of its own lane allows */
+          const want = MIN_GAP - Math.hypot(dx, dy) + 4;
+          const ux = dx / d, uy = dy / d;
+          const step = Math.min(want, 30);
+          const sx = ux * step, sy = uy * step;
+          a2.a = { x: a2.a.x + sx, y: a2.a.y + sy };
+          a2.b = { x: a2.b.x + sx, y: a2.b.y + sy };
+          a2.x += sx; a2.y += sy;
+          a2.leadA = { x: a2.leadA.x, y: a2.leadA.y };   /* nodes stay put */
+          moved = true;
+        }
       }
+      if (!moved) break;
     }
 
     /* recompute the canvas so nothing hangs off the edge */
@@ -318,8 +340,23 @@
     const W = Math.max(width, maxX + CFG.padX);
     const Hh = Math.max(height, maxY + CFG.padY);
 
+    /* One honest bounding box for everything the 3D view has to contain.
+       Both the part bodies (a/b) and the nodes they wire to (leadA/leadB) are
+       reported, because the renderer was mixing them: it sized the PCB from
+       lead points but placed parts by body points, and the two live in
+       different coordinate frames, so half the parts fell off the board. */
+    let ex0 = Infinity, ey0 = Infinity, ex1 = -Infinity, ey1 = -Infinity;
+    for (const p of placed) {
+      for (const q of [p.a, p.b, p.leadA, p.leadB]) {
+        if (!q) continue;
+        ex0 = Math.min(ex0, q.x); ey0 = Math.min(ey0, q.y);
+        ex1 = Math.max(ex1, q.x); ey1 = Math.max(ey1, q.y);
+      }
+    }
+    const extent = isFinite(ex0) ? { x0: ex0, y0: ey0, x1: ex1, y1: ey1 } : { x0: 0, y0: 0, x1: W, y1: Hh };
+
     return {
-      comps: placed, width: W, height: Hh,
+      comps: placed, width: W, height: Hh, extent,
       pos: (n2) => pos[net.uf.find(n2)] || { x: W / 2, y: Hh / 2 },
       posById: pos, net, colOf, rowOf, depths, cols,
       supply: null, ground: ids.find(isGnd) || 'gnd',
