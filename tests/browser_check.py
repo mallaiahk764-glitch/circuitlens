@@ -571,6 +571,47 @@ def main():
         check('every library circuit animates current', not dead, dead)
         check('no flow is a bare stub or sits off the board', not off_path, off_path)
 
+        # ---- copper must not merge two different nets ----
+        # The user's report was that traces were "cut off and merge at different
+        # places". A merge is the unforgivable one: if two nets' copper touches,
+        # the board shows a short that the circuit does not have, and no amount
+        # of labelling helps a student untangle it. So every drawn run is tested
+        # pairwise for a true segment crossing, skipping pairs on the same net.
+        #
+        # This caught a real regression: turning every lead into an L-bend made
+        # the bridge draw two edge rails that looked like extra nets, and the
+        # body-avoidance detour before that put three runs through other nets.
+        merged, run_totals = [], {}
+        for cid in lib_ids:
+            pg.evaluate("""(id) => { const s = CL.library.byId(id);
+              CL.ui.adopt(s.circuit, s.title, s.topic, s.explanation, 'check'); }""", cid)
+            pg.wait_for_timeout(700)
+            res = pg.evaluate("""() => {
+              const st = CL.ui.State;
+              const sc = CL.three.buildScene(st.circuit,
+                CL.schematic.chooseLayout(st.circuit, {}), st.reading);
+              const runs = sc.runs || [];
+              const o = (p, q, r) => {
+                const v = (q[1] - p[1]) * (r[0] - q[0]) - (q[0] - p[0]) * (r[1] - q[1]);
+                return Math.abs(v) < 1e-9 ? 0 : (v > 0 ? 1 : 2);
+              };
+              const x2 = (a, b, c, d) => {
+                const o1 = o(a, b, c), o2 = o(a, b, d), o3 = o(c, d, a), o4 = o(c, d, b);
+                return o1 && o2 && o3 && o4 && o1 !== o2 && o3 !== o4;
+              };
+              let bad = 0;
+              for (let i = 0; i < runs.length; i++)
+                for (let j = i + 1; j < runs.length; j++)
+                  if (x2(runs[i].p0, runs[i].p1, runs[j].p0, runs[j].p1)) bad++;
+              return { n: runs.length, bad: bad };
+            }""")
+            run_totals[cid] = res['n']
+            if res['bad'] > 0:
+                merged.append((cid, res['bad']))
+        check('no two nets have copper that crosses', not merged, merged)
+        check('every library circuit draws copper runs',
+              all(v > 0 for v in run_totals.values()), run_totals)
+
         # The op-amp must really amplify. The library source is a SINE, so the
         # DC operating point is legitimately 0 V; the numbers a student reads
         # come from the transient, which is what this checks.
