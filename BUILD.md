@@ -222,3 +222,40 @@ stayed one row, pushing the layout viewport to 470 px on a 390 px
 screen. The page scrolled sideways 80 px and every fixed element landed
 off screen. The header now wraps under 720 px, and the suite asserts
 `scrollWidth <= clientWidth` on a phone.
+
+## Keys: one shared, one private, and who pays
+
+The site runs with no key at all — the library simulates fully without
+one. Online features (photo, describe, deep explain, tutor) need a model,
+and there are two ways to get one.
+
+**The shared key.** `tools/build.py` accepts `CL_DEFAULT_KEY` and writes
+`window.CL_DEFAULT_KEY` into the page. Every online feature falls back to
+it, so a signed-in student can use the site with nothing pasted. The
+precedence lives in `ai.resolveKey`: the student's own key always wins,
+then the shared key, then nothing.
+
+A key in a public page is readable by anyone — that is not hidden, just
+accepted. What actually protects the quota:
+
+- **Sign-in required.** `CL.ui.aiBlocked()` returns `'signin'` for guests
+  when the shared key would be spent, and the caller opens the sheet.
+- **Daily cap per account**, counted in this browser (`cl_ai_day`, 40
+  uses). Clearing storage resets it; the cap is a classroom speed bump,
+  not a security boundary. Say that plainly rather than implying more.
+- **Own key bypasses both.** A student who pastes their own key spends
+  their own quota and works signed out.
+
+**The split that matters.** Reading whether AI is available must be
+PURE (`aiBlocked`); only actually spending may open dialogs (`spendAi`).
+An early version called `spendAi` from the tutor's boot to word its empty
+state, so loading the page threw the sign-in sheet over the simulator at
+68 ms. The browser suite now asserts the sheet is shut on load.
+
+**Flash and Deep.** The tutor's depth button picks the model list:
+Flash first for normal answers, Pro first (`GEMINI_PREF_PRO`) when Deep
+is on. The cached-model shortcut only outranks the list when no depth was
+requested — a Deep answer that silently used cached Flash would be the
+wrong model with the right label. The keyless build and the keyed build
+are both exercised: with a key the gate is asserted, without one the
+suite asserts there is no gate and the simulation still runs.
