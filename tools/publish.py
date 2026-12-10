@@ -17,7 +17,11 @@ REPO = 'mallaiahk764-glitch/circuitlens'
 BRANCH = 'main'
 API = 'https://api.github.com/repos/' + REPO + '/contents/'
 
-ALL = ['dist/index.html', 'index.html', 'BUILD.md'] + [
+# NOTE: the repository root index.html IS the built page (GitHub Pages serves
+# the repo root). The source template lives in dev/index.html and must never be
+# published to the root: doing so replaces the app with a page that only links
+# to /src/*.js, which 404s on a project-site URL.
+ALL = ['dist/index.html', 'BUILD.md'] + [
     'src/' + n + '.js' for n in ('solver', 'netlist', 'flow', 'schematic',
                                  'three', 'plot', 'analyses', 'library', 'ai',
                                  'store', 'auth', 'accounts', 'ui')
