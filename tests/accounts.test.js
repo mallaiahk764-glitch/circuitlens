@@ -21,6 +21,7 @@
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
+const webcrypto = require('crypto').webcrypto;
 
 const SRC = path.join(__dirname, '..', 'src');
 const ORDER = ['solver', 'netlist', 'flow', 'schematic', 'three', 'plot',
@@ -48,8 +49,7 @@ function makeStorage(limit) {
 function loadCL(opts) {
   opts = opts || {};
   const ctx = { console, setTimeout, clearTimeout, Promise, Image: function () {},
-    TextEncoder,
-    crypto: (typeof crypto !== 'undefined' && crypto.webcrypto) ? crypto.webcrypto : undefined };
+    TextEncoder, crypto: webcrypto };
   ctx.window = ctx;
   ctx.localStorage = opts.storage || makeStorage(opts.limit);
   ctx.document = { createElement: () => ({ getContext: () => null, style: {} }), head: { appendChild() {} } };
@@ -149,10 +149,17 @@ check('with no Firebase config the app still reports ready',
   bare.auth.state().configured === false);
 check('and offers no save action it cannot keep',
   bare.auth.state().canSave === false);
-check('isAdmin: the listed admin email is admin',
-  bare.auth.isAdmin({ email: 'mallaiahk764@gmail.com' }) === true);
-check('isAdmin: a random email is not', bare.auth.isAdmin({ email: 'x@y.z' }) === false);
-check('isAdmin: nobody is admin without an email or flag', bare.auth.isAdmin({}) === false);
+check('isAdmin: a verified Firebase owner account is admin',
+  bare.auth.isAdmin({ uid: 'firebase-owner-uid', email: 'mallaiahk764@gmail.com', emailVerified: true }) === true);
+check('isAdmin: an unverified Firebase email is not admin',
+  bare.auth.isAdmin({ uid: 'firebase-owner-uid', email: 'mallaiahk764@gmail.com', emailVerified: false }) === false);
+check('isAdmin: a local profile cannot claim the owner email',
+  bare.auth.isAdmin({ uid: 'local:mallaiahk764@gmail.com', email: 'mallaiahk764@gmail.com', emailVerified: true, local: true }) === false);
+check('isAdmin: a supplied admin flag is not trusted',
+  bare.auth.isAdmin({ uid: 'firebase-other-uid', email: 'x@y.z', emailVerified: true, admin: true }) === false);
+check('isAdmin: a random email is not',
+  bare.auth.isAdmin({ uid: 'firebase-other-uid', email: 'x@y.z', emailVerified: true }) === false);
+check('isAdmin: nobody is admin without a trusted identity', bare.auth.isAdmin({}) === false);
 
 let guestState = bare.auth.continueAsGuest();
 check('continueAsGuest leaves you in guest mode', guestState.guest === true && guestState.mode === 'guest');
@@ -187,7 +194,7 @@ async function accountTier() {
 
   const u = await auth.register('mallaiahk764@gmail.com', 'circuit123', 'Mallaiah');
   check('registering creates a signed-in account', !!u && u.email === 'mallaiahk764@gmail.com');
-  check('the admin email is admin on the local account', u.admin === true);
+  check('a local registration cannot claim the admin role', u.admin === false);
   check('a local account can save (canSave)', A.auth.state().canSave !== false);
 
   const plain = await auth.register('student@example.com', 'password99', 'Student');
@@ -202,6 +209,8 @@ async function accountTier() {
 
   try { await auth.register('short@example.com', 'abc'); check('a short password is rejected', false); }
   catch (e) { check('a short password is rejected', /8 characters/i.test(e.message)); }
+  try { await auth.register('long@example.com', 'x'.repeat(129)); check('password length is bounded', false); }
+  catch (e) { check('password length is bounded', /128 characters/i.test(e.message)); }
 
   /* Sign-in is case-insensitive on the email, exact on the password. */
   auth.continueAsGuest();
@@ -221,17 +230,22 @@ async function accountTier() {
   /* The password must never be recoverable from storage. */
   const raw = rawStorage(A);
   check('the password is not stored anywhere', raw.indexOf('circuit123') < 0);
-  check('only a salt and a hash are stored', /"salt":"[0-9a-f]{32}"/.test(raw) && /"hash":"[0-9a-f]{16,64}"/.test(raw));
+  check('password storage uses salted PBKDF2-SHA-256',
+    /"salt":"[0-9a-f]{32}"/.test(raw) && /"hash":"[0-9a-f]{64}"/.test(raw) &&
+    /"kdf":"pbkdf2-sha256"/.test(raw) && /"iterations":210000/.test(raw));
 
   /* Session survives a reload of the module (one process, re-read storage). */
   const A2 = loadCL({ storage: A.__storage });
   const resumed = A2.auth.resumeLocal();
   check('a session survives a reload', !!resumed && resumed.email === 'mallaiahk764@gmail.com');
-  check('and it is still admin after the reload', resumed.admin === true);
+  check('a local admin-email session stays non-admin after reload', resumed.admin === false);
 
-  check('the admin can list the accounts on the device',
-    auth.localAccounts().length === 2, auth.localAccounts().length);
+  check('a local profile cannot list device accounts as an admin',
+    auth.localAccounts().length === 0, auth.localAccounts().length);
 
+  try { await auth.changePassword('student@example.com', 'newpassword1'); check('a local profile cannot reset another account', false); }
+  catch (e) { check('a local profile cannot reset another account', e.code === 'auth/local-account-forbidden'); }
+  await auth.signInLocal('student@example.com', 'password99');
   await auth.changePassword('student@example.com', 'newpassword1');
   const re = await auth.signInLocal('student@example.com', 'newpassword1');
   check('a reset password works', re.email === 'student@example.com');
@@ -240,6 +254,26 @@ async function accountTier() {
 
   await auth.signOut();
   check('signing out clears the session', auth.hasLocalSession() === false && auth.state().guest === true);
+}
+
+/* Existing devices contain the former one-round salted SHA-256 record. A good
+ * login must upgrade that record in place without changing the local account. */
+async function legacyAccountMigrationTier() {
+  const A = loadCL();
+  const salt = '00112233445566778899aabbccddeeff';
+  const digest = await require('crypto').webcrypto.subtle.digest(
+    'SHA-256', new TextEncoder().encode(salt + ':legacy-pass-123')
+  );
+  const oldHash = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  A.__storage.setItem('cl_accounts_v1', JSON.stringify([{
+    email: 'legacy@example.com', name: 'Legacy', salt, hash: oldHash,
+    createdAt: 1, lastSeen: 1
+  }]));
+  const user = await A.auth.signInLocal('legacy@example.com', 'legacy-pass-123');
+  const stored = JSON.parse(A.__storage.getItem('cl_accounts_v1'))[0];
+  check('legacy device profiles still sign in', user && user.email === 'legacy@example.com');
+  check('successful legacy sign-in upgrades to PBKDF2',
+    stored.kdf === 'pbkdf2-sha256' && stored.iterations === 210000 && stored.hash !== oldHash);
 }
 
 /* Every key and value this instance has written, as text. */
@@ -342,6 +376,29 @@ async function modelTier() {
       { id: 'RL', type: 'resistor', from: 'vout', to: 'gnd', value: 1000 }]
   });
   const KEY = 'AIzaTESTKEY000000000000000000000000000';
+
+  const requestedModels = [];
+  const prefCtx = {
+    window: {}, console, setTimeout, clearTimeout, TextEncoder,
+    localStorage: { getItem: () => null, setItem: () => {} },
+    fetch: (url) => {
+      requestedModels.push(String(url));
+      return Promise.resolve({ ok: true, status: 200,
+        text: () => Promise.resolve(JSON.stringify({ candidates: [{
+          content: { parts: [{ text: '{"working":["Measured response."],"keyPoints":[],"equations":[]}' }] },
+          finishReason: 'STOP'
+        }] })) });
+    }
+  };
+  prefCtx.window = prefCtx;
+  vm.createContext(prefCtx);
+  vm.runInContext(fs2.readFileSync(path.join(SRC, 'ai.js'), 'utf8'), prefCtx, { filename: 'ai.js' });
+  await prefCtx.CL.ai.explain({}, KEY);
+  check('Gemini Flash is used by default', /\/models\/gemini-[^/]*flash/i.test(requestedModels[0]), requestedModels[0]);
+  requestedModels.length = 0;
+  await prefCtx.CL.ai.explain({}, KEY, { depth: 'deep' });
+  check('Gemini Pro is considered only on an explicit deep request',
+    /\/models\/gemini-[^/]*pro/i.test(requestedModels[0]), requestedModels[0]);
 
   const ok = await loadWithReply(GOOD).generate('half wave rectifier', KEY);
   check('a normal model reply builds a circuit', ok.circuit.components.length === 3);
@@ -483,26 +540,43 @@ async function tutorTier() {
   }
 
   const OWN = 'AIzaSyOWNKEYaaaaaaaaaaaaaaaaaaaaaaaaaaa';
-  const SHARED = 'AIzaSySHAREDKEYbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  const SHARED_ROUTE = '__circuitlens_shared_gemini__';
 
   let c = loadWithStore({});
   check('with no key anywhere, resolveKey is empty', c.CL.ai.resolveKey('') === '');
 
-  c = loadWithStore({ cl_default_key: SHARED });
-  check('a saved shared key is used', c.CL.ai.resolveKey('') === SHARED);
-  check('a student key is preferred over the shared one', c.CL.ai.resolveKey(OWN) === OWN, 'own key lost to shared key');
-  check('hasDefault tells the UI a shared key exists', c.CL.ai.hasDefault() === true);
+  c = loadWithStore({ cl_default_key: 'AIzaSyOLDPUBLICKEYbbbbbbbbbbbbbbbbbbbbbb' });
+  check('legacy localStorage shared keys are not used', c.CL.ai.resolveKey('') === '');
 
-  c = loadWithStore({ cl_default_key: SHARED, cl_key: OWN });
-  check('defaultKey ignores the student slot', c.CL.ai.defaultKey() === SHARED);
+  c = loadWithStore({});
+  c.CL_SHARED_AI_ENABLED = true;
+  check('shared AI selects a non-secret server route marker', c.CL.ai.resolveKey('') === SHARED_ROUTE);
+  check('the route marker is not treated as a real API key', c.CL.ai.isSharedKey(c.CL.ai.resolveKey('')));
+  check('a student key takes precedence over the shared route', c.CL.ai.resolveKey(OWN) === OWN);
+  check('hasDefault reports the enabled shared proxy', c.CL.ai.hasDefault() === true);
+  check('defaultKey exposes only the route marker', c.CL.ai.defaultKey() === SHARED_ROUTE);
+
+  c = loadWithStore({ cl_key: OWN });
+  c.CL_SHARED_AI_ENABLED = true;
+  check('the saved student key still outranks the shared route', c.CL.ai.resolveKey(OWN) === OWN);
 
   c = loadWithStore({ cl_default_key: 'gsk_notvisioncapable123456789' });
-  check('a chat-only key is refused for photo work', c.CL.ai.resolveKey('') === '', c.CL.ai.resolveKey(''));
+  check('legacy chat-only defaults are ignored', c.CL.ai.resolveKey('') === '');
 
-  /* window.CL_DEFAULT_KEY is how the build-time key arrives. */
   c = loadWithStore({});
-  c.CL_DEFAULT_KEY = SHARED;
-  check('the build-time key is picked up from window', c.CL.ai.resolveKey('') === SHARED);
+  c.CL_SHARED_AI_ENABLED = true;
+  const GROQ = 'gsk_student_own_key_12345678901234567890';
+  check('an unsupported own-key task never falls back to the shared key',
+    c.CL.ai.resolveKey(GROQ) === GROQ);
+  let groqPhotoError = '';
+  try { await c.CL.ai.read('data:image/jpeg;base64,/9j/2Q==', '', GROQ); }
+  catch (e) { groqPhotoError = e.message; }
+  check('a chat-only own key gives a clear photo limitation', /do not read photos/i.test(groqPhotoError), groqPhotoError);
+
+  /* The former public build-time provider key must not be consumed. */
+  c = loadWithStore({});
+  c.CL_DEFAULT_KEY = 'AIzaSyFORMERPUBLICKEYcccccccccccccccccccc';
+  check('window.CL_DEFAULT_KEY is never treated as a shared credential', c.CL.ai.resolveKey('') === '');
 
   /* The tutor's context must carry the student's real numbers. */
   const tut = loadCL();
@@ -568,6 +642,7 @@ if (bridge) {
 
 (async function () {
   await accountTier();
+  await legacyAccountMigrationTier();
   parserTier(loadCL());
   await modelTier();
   await tutorTier();
