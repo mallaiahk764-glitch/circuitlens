@@ -160,7 +160,7 @@
           </div>
         </div>
         <div class="tutor-key" id="tutorKeyRow" hidden>
-          <input type="password" id="tutorKeyInput" placeholder="Paste a Gemini / OpenAI / Claude API key">
+          <input type="password" id="tutorKeyInput" aria-label="Your API key for the tutor" placeholder="Paste a Gemini / OpenAI / Claude API key">
           <button class="btn tiny" id="tutorKeySave">Use</button>
         </div>
         <div class="tutor-log" id="tutorLog" role="log" aria-live="polite"></div>
