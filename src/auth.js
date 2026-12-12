@@ -10,9 +10,9 @@
  * is not a secret), so it ships in the page. Access control lives in the
  * Firestore rules documented in docs/google-sign-in.md.
  *
- * Admin: a user is admin when their uid is listed in ADMIN_UIDS or their email
- * is in ADMIN_EMAILS (below). The same two rules are written into the
- * Firestore rules so the app's idea of admin and the database's cannot drift.
+ * The admin badge is a presentation-only role for a verified Firebase
+ * account whose email is in ADMIN_EMAILS. Local profiles never qualify.
+ * Firestore rules and server endpoints remain the actual authorization layer.
  *
  * Everything here is defensive: with no config the app must still boot, work
  * offline and never show a broken account button. That is what makes this
@@ -71,10 +71,14 @@
   }
 
   function isAdmin(user) {
-    if (!user) return false;
-    if (user.admin) return true;
-    const email = String(user.email || '').toLowerCase();
-    return ADMIN_EMAILS.map((e) => e.toLowerCase()).indexOf(email) >= 0;
+    /* A local profile can claim any email and is not an identity. Only a
+       verified Firebase account may receive the presentation-only admin role;
+       server and Firestore authorization must still be enforced separately. */
+    if (!user || user.local || !user.uid || String(user.uid).startsWith('local:') || user.emailVerified !== true) {
+      return false;
+    }
+    const email = String(user.email || '').trim().toLowerCase();
+    return ADMIN_EMAILS.some((e) => e.toLowerCase() === email);
   }
 
   function shape(u) {
@@ -82,10 +86,11 @@
     const out = {
       uid: u.uid || '',
       email: u.email || '',
+      emailVerified: u.emailVerified === true,
       name: u.displayName || (u.email ? u.email.split('@')[0] : 'Student'),
-      photo: u.photoURL || '',
-      admin: isAdmin({ email: u.email, admin: false })
+      photo: u.photoURL || ''
     };
+    out.admin = isAdmin(out);
     return out;
   }
 
@@ -181,6 +186,20 @@
     });
   }
 
+  function getIdToken() {
+    if (!Auth.configured) return Promise.reject(new Error('Sign in with Google before using shared AI.'));
+    return whenSdk().then((sdk) => {
+      const user = sdk.auth && sdk.auth.currentUser;
+      if (!user || !Auth.user || Auth.user.local || !Auth.user.uid) {
+        throw new Error('Sign in with Google before using shared AI.');
+      }
+      return user.getIdToken();
+    }).then((token) => {
+      if (!token) throw new Error('Could not verify the signed-in account. Sign in again.');
+      return token;
+    });
+  }
+
   function clearLocalSession() {
     try { localStorage.removeItem(SESSION_KEY); } catch (e) {}
   }
@@ -223,14 +242,17 @@
   /* --------------------------------------------------- local accounts ---- */
   /* On-site email + password accounts. These work with no Firebase project at
      all, which is the point: the site must let its owner sign in on day one.
-     Accounts and their salt/hash live in this browser's localStorage; the
-     password itself is never stored, only salt + SHA-256(salt + password),
-     and a session token survives a reload.
-     When Firebase is configured later, a local account can be linked to it
-     without the student losing their saved circuits (same email key). */
+     Accounts and their salted PBKDF2 hash live in this browser's localStorage;
+     the password itself is never stored, and a local session survives reloads.
+     These device-local accounts are convenience profiles, not cloud identities.
+     Configuring Firebase does not automatically link local profiles; it only
+     enables Google identity and cloud storage for accounts signed in there. */
   const ACCT_KEY = 'cl_accounts_v1';
   const SESSION_KEY = 'cl_session_v1';
-  const ITERATIONS = 1;
+  const ITERATIONS = 210000;
+  const MAX_PASSWORD_LENGTH = 128;
+  const LEGACY_KDF = 'sha256-v1';
+  const CURRENT_KDF = 'pbkdf2-sha256';
 
   function readAccounts() {
     try {
@@ -245,40 +267,45 @@
   }
 
   function randomSalt() {
+    if (typeof crypto === 'undefined' || !crypto.getRandomValues) {
+      throw new Error('Secure random generation is unavailable in this browser');
+    }
     const a = new Uint8Array(16);
-    if (typeof crypto !== 'undefined' && crypto.getRandomValues) crypto.getRandomValues(a);
-    else for (let i = 0; i < a.length; i++) a[i] = Math.floor(Math.random() * 256);
+    crypto.getRandomValues(a);
     let out = '';
     for (let i = 0; i < a.length; i++) out += ('0' + a[i].toString(16)).slice(-2);
     return out;
   }
 
   const te = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+  function hex(buf) {
+    const b = new Uint8Array(buf);
+    let out = '';
+    for (let i = 0; i < b.length; i++) out += ('0' + b[i].toString(16)).slice(-2);
+    return out;
+  }
+  function requireWebCrypto() {
+    if (typeof crypto === 'undefined' || !crypto.subtle || !te) {
+      return Promise.reject(new Error('Secure password hashing is unavailable; use a modern browser over HTTPS'));
+    }
+    return Promise.resolve();
+  }
 
-  /* SHA-256 via WebCrypto. Fallback below keeps node tests and very old
-     browsers working; it is only ever reached when subtle is missing. */
-  function hashPassword(password, salt) {
-    const input = salt + ':' + password;
-    if (typeof crypto !== 'undefined' && crypto.subtle && te) {
-      return crypto.subtle.digest('SHA-256', te.encode(input)).then((buf) => {
-        const b = new Uint8Array(buf);
-        let out = '';
-        for (let i = 0; i < b.length; i++) out += ('0' + b[i].toString(16)).slice(-2);
-        return out;
-      });
-    }
-    /* Tiny non-cryptographic fallback so registration cannot hard-fail in an
-       environment without WebCrypto. Never used by a browser that has it. */
-    let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
-    for (let i = 0; i < input.length; i++) {
-      const c = input.charCodeAt(i);
-      h1 = Math.imul(h1 ^ c, 2654435761);
-      h2 = Math.imul(h2 ^ c, 1597334677);
-    }
-    h1 = (h1 ^ (h1 >>> 16)) >>> 0;
-    h2 = (h2 ^ (h2 >>> 13)) >>> 0;
-    return Promise.resolve(('00000000' + h1.toString(16)).slice(-8) +
-      ('00000000' + h2.toString(16)).slice(-8));
+  /* New local passwords use a deliberately slow PBKDF2-SHA-256 derivation.
+     The old single-round digest remains only for one-time migration after a
+     successful login. Never fall back to a homemade/non-cryptographic hash. */
+  function hashPassword(password, salt, rounds) {
+    const iterations = Math.max(10000, Math.min(500000, Number(rounds) || ITERATIONS));
+    return requireWebCrypto().then(() => crypto.subtle.importKey(
+      'raw', te.encode(String(password)), 'PBKDF2', false, ['deriveBits']
+    )).then((key) => crypto.subtle.deriveBits({
+      name: 'PBKDF2', hash: 'SHA-256', salt: te.encode(String(salt)), iterations
+    }, key, 256)).then(hex);
+  }
+  function legacyHashPassword(password, salt) {
+    return requireWebCrypto().then(() => crypto.subtle.digest(
+      'SHA-256', te.encode(String(salt) + ':' + String(password))
+    )).then(hex);
   }
 
   function normEmail(e) { return String(e || '').trim().toLowerCase(); }
@@ -322,19 +349,25 @@
     if (String(password || '').length < 8) {
       return Promise.reject(new Error('Use at least 8 characters for the password'));
     }
+    if (String(password || '').length > MAX_PASSWORD_LENGTH) {
+      return Promise.reject(new Error('Use 128 characters or fewer for the password'));
+    }
     const list = readAccounts();
     if (list.some((a) => a.email === em)) {
       const e = new Error('An account with that email already exists here. Sign in instead.');
       e.code = 'auth/email-in-use';
       return Promise.reject(e);
     }
-    const salt = randomSalt();
-    return hashPassword(password, salt).then((hash) => {
+    let salt;
+    try { salt = randomSalt(); } catch (e) { return Promise.reject(e); }
+    return hashPassword(password, salt, ITERATIONS).then((hash) => {
       const acct = {
         email: em,
         name: String(name || '').trim().slice(0, 60) || em.split('@')[0],
         salt: salt,
         hash: hash,
+        kdf: CURRENT_KDF,
+        iterations: ITERATIONS,
         createdAt: Date.now(),
         lastSeen: Date.now()
       };
@@ -346,14 +379,36 @@
 
   function signInLocal(email, password) {
     const em = normEmail(email);
-    const acct = readAccounts().find((a) => a.email === em);
-    if (!acct) return Promise.reject(badCreds());
-    return hashPassword(password, acct.salt).then((hash) => {
-      if (hash !== acct.hash) throw badCreds();
-      const list = readAccounts();
+    const list = readAccounts();
+    const acct = list.find((a) => a.email === em);
+    if (!acct) {
+      /* Keep unknown-account timing closer to a real password check so the
+         local store does not become an easy email-enumeration oracle. */
+      return hashPassword(password, 'circuitlens-dummy-salt', ITERATIONS)
+        .then(() => { throw badCreds(); });
+    }
+    const legacy = !acct.kdf || acct.kdf === LEGACY_KDF;
+    const check = legacy
+      ? legacyHashPassword(password, acct.salt)
+      : hashPassword(password, acct.salt, acct.iterations);
+    return check.then((candidate) => {
+      if (candidate !== acct.hash) throw badCreds();
       const row = list.find((a) => a.email === em);
-      if (row) { row.lastSeen = Date.now(); writeAccounts(list); }
-      return startSession(acct);
+      if (!row) throw badCreds();
+      row.lastSeen = Date.now();
+      if (legacy) {
+        /* Upgrade existing device profiles on the first successful sign-in. */
+        row.salt = randomSalt();
+        return hashPassword(password, row.salt, ITERATIONS).then((upgraded) => {
+          row.hash = upgraded;
+          row.kdf = CURRENT_KDF;
+          row.iterations = ITERATIONS;
+          if (!writeAccounts(list)) throw new Error('Could not update the local account in browser storage');
+          return startSession(row);
+        });
+      }
+      if (!writeAccounts(list)) throw new Error('Could not update the local account in browser storage');
+      return startSession(row);
     });
   }
 
@@ -361,25 +416,41 @@
      recover a forgotten password and by a user to change their own. */
   function changePassword(email, newPassword) {
     const em = normEmail(email);
+    const current = Auth.user;
+    const mayManage = !!(current && (
+      (current.local && normEmail(current.email) === em) || isAdmin(current)
+    ));
+    if (!mayManage) {
+      const e = new Error('Sign in to that local account, or use the verified admin account to reset it.');
+      e.code = 'auth/local-account-forbidden';
+      return Promise.reject(e);
+    }
     if (String(newPassword || '').length < 8) {
       return Promise.reject(new Error('Use at least 8 characters for the new password'));
+    }
+    if (String(newPassword || '').length > MAX_PASSWORD_LENGTH) {
+      return Promise.reject(new Error('Use 128 characters or fewer for the new password'));
     }
     const list = readAccounts();
     const acct = list.find((a) => a.email === em);
     if (!acct) return Promise.reject(new Error('No local account with that email on this device'));
-    const salt = randomSalt();
-    return hashPassword(newPassword, salt).then((hash) => {
+    let salt;
+    try { salt = randomSalt(); } catch (e) { return Promise.reject(e); }
+    return hashPassword(newPassword, salt, ITERATIONS).then((hash) => {
       acct.salt = salt;
       acct.hash = hash;
-      writeAccounts(list);
+      acct.kdf = CURRENT_KDF;
+      acct.iterations = ITERATIONS;
+      if (!writeAccounts(list)) throw new Error('Could not update the local account in browser storage');
       return true;
     });
   }
 
   function localAccounts() {
+    if (!Auth.user || !isAdmin(Auth.user)) return [];
     return readAccounts().map((a) => ({
       email: a.email, name: a.name, createdAt: a.createdAt, lastSeen: a.lastSeen,
-      admin: isAdmin({ email: a.email, admin: false })
+      admin: false
     }));
   }
 
@@ -434,7 +505,7 @@
   Auth.state = state;
 
   CL.auth = {
-    Auth, state, setConfig, watch, signInGoogle, signOut, continueAsGuest,
+    Auth, state, setConfig, watch, signInGoogle, getIdToken, signOut, continueAsGuest,
     onChange, notify,
     wasGuest, isAdmin, cloudDriver, ADMIN_EMAILS,
     /* local password accounts */
