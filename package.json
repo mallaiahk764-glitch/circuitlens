@@ -1,5 +1,17 @@
 {
-  "dependencies": {
+  "name": "circuit-lens",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Browser-based circuit schematic, simulation, and learning tool",
+  "scripts": {
+    "build": "python3 tools/build.py",
+    "preview": "python3 -m http.server 8080 --bind 0.0.0.0 --directory dist",
+    "test": "node --test tests/accounts.test.js tests/assignment1.test.js tests/nodal_audit.test.js tests/api_security.test.js",
+    "test:browser": "python3 tests/browser_check.py",
+    "test:site": "python3 tests/site_structure.py",
+    "check": "npm run build && npm test && npm run test:site && npm run test:browser"
+  },
+  "devDependencies": {
     "terser": "^5.51.4"
   }
 }
