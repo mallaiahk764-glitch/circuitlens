@@ -296,7 +296,87 @@
     return {
       cell: colOf, pos, comps: placed, width, height,
       supply, ground, yTop, yBot, yMid, rails, colOf, cols,
-      bottomNode: ground
+      bottomNode: ground,
+      layoutKind: 'ladder',
+      /* The 3D board is built from THIS layout, so it needs the same fields the
+         netlist layout supplies: an extent to map layout space onto the PCB,
+         and a position per net so a net can be named where it is. Both are
+         derived from the parts that were just placed. */
+      extent: (() => {
+        let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+        for (const q of placed) {
+          for (const pt of [q.a, q.b]) {
+            if (!pt) continue;
+            x0 = Math.min(x0, pt.x); x1 = Math.max(x1, pt.x);
+            y0 = Math.min(y0, pt.y); y1 = Math.max(y1, pt.y);
+          }
+        }
+        if (!isFinite(x0)) return { x0: 0, y0: 0, x1: width, y1: height };
+        /* The rails at yTop/yBot are where the wires actually run, and on a
+           ladder they sit outside the part bodies. Leaving them out made the
+           board a thin ribbon: extent was 282x118 while the layout reserved
+           430x306, so the PCB came out 361 wide and 173 tall with the two rails
+           pressed against its edges and nothing on the board between them.
+           Including both rails and keeping the drawn width gives the board the
+           proportions of the drawing it came from. */
+        y0 = Math.min(y0, yTop);
+        y1 = Math.max(y1, yBot);
+        x0 = Math.min(x0, 0);
+        x1 = Math.max(x1, width);
+        return { x0, y0, x1, y1 };
+      })(),
+      /* Where each net's name belongs.
+       *
+       * Averaging the parts' endpoint coordinates does not work on a ladder: a
+       * rung is drawn rail to rail, so R1 reports a=(356,54) b=(356,172) even
+       * though it is the part ABOVE the vout junction. Averaging those put vout
+       * at R2's bottom and put gnd in mid-air between the rails.
+       *
+       * On a ladder the nets are named by where they sit relative to the rails:
+       * the supply net runs along the top rail, the return along the bottom, and
+       * a rung's inner node is the junction at that rung's own height, on the
+       * side its parts hang from.
+       */
+      posById: (() => {
+        const out = {};
+        const midX = (() => {
+          const xs = placed.map((q) => q.x);
+          return xs.length ? (Math.min(...xs) + Math.max(...xs)) / 2 : width / 2;
+        })();
+        /* An inner net is the junction where the parts that share it meet, so
+           its height is the mean of those parts' rows. A net carried by a
+           single rung sits at that rung's own height. */
+        const ys = {};
+        for (const q of placed) {
+          for (const n of [q.na, q.nb]) {
+            if (n == null || n === supply || n === ground) continue;
+            (ys[n] = ys[n] || []).push(q.y);
+          }
+        }
+        /* x matters as much as y: the wire carrying an inner net runs down the
+           side its parts hang from, so the name belongs on THAT column. Placing
+           every inner net at the canvas mid-x left `vout` floating in the middle
+           of empty laminate while its junction sat on the right-hand rung. */
+        const xsOf = {};
+        for (const q of placed) {
+          for (const n of [q.na, q.nb]) {
+            if (n == null || n === supply || n === ground) continue;
+            (xsOf[n] = xsOf[n] || []).push(q.x);
+          }
+        }
+        for (const n in ys) {
+          const v = ys[n], u = xsOf[n] || [];
+          const x = u.length ? u.reduce((a, b) => a + b, 0) / u.length : midX;
+          /* a name on a full-height rung would print across the rail itself, so
+             step just clear of it to the left */
+          const onRail = placed.some((q) => Math.abs(q.x - x) < 2 && q.vertical);
+          out[n] = { x: onRail ? x - 46 : x, y: v.reduce((a, b) => a + b, 0) / v.length };
+        }
+        /* the rails themselves */
+        if (supply) out[supply] = out[supply] || { x: midX, y: yTop };
+        if (ground) out[ground] = out[ground] || { x: midX, y: yBot };
+        return out;
+      })()
     };
   }
 
@@ -474,6 +554,110 @@
     return { op, inv, noninv, out, src, fb, rin, pn };
   }
 
+  /* A single NPN with collector/base bias resistors is a very common
+     * classroom stage. It is a three-terminal topology, not three independent
+     * two-terminal edges: the collector and emitter pins must actually meet
+     * their named nets, and the base must not be routed through the collector
+     * resistor. Detect only the complete, simple common-emitter pattern; more
+     * complicated BJT circuits keep the general netlist renderer. */
+  function bjtStage(circuit) {
+    const comps = (circuit && circuit.components) || [];
+    const qs = comps.filter((c) => c.type === 'bjt');
+    const srcs = comps.filter((c) => c.type === 'vsource');
+    if (qs.length !== 1 || srcs.length !== 1 || comps.length !== 4) return null;
+    const q = qs[0], src = srcs[0], pn = q.pins || {};
+    const pick = (keys) => { for (const k of keys) if (pn[k] != null) return pn[k]; return null; };
+    const collector = pick(['c', 'collector', 'drain']);
+    const base = pick(['b', 'base', 'gate']);
+    const emitter = pick(['e', 'emitter', 'source']);
+    const isGnd = (n) => /^(gnd|0|ground|earth|vss)$/i.test(String(n || ''));
+    if (collector == null || base == null || emitter == null ||
+        (q.polarity && String(q.polarity).toLowerCase() !== 'npn') || !isGnd(emitter)) return null;
+    const ground = isGnd(src.from) ? src.from : isGnd(src.to) ? src.to : null;
+    if (ground == null) return null;
+    const supply = src.from === ground ? src.to : src.from;
+    if (supply == null || collector === base || collector === supply || base === supply) return null;
+    const joins = (r, n) => r.type === 'resistor' &&
+      ((r.from === supply && r.to === n) || (r.to === supply && r.from === n));
+    const rc = comps.filter((c) => joins(c, collector));
+    const rb = comps.filter((c) => joins(c, base));
+    if (rc.length !== 1 || rb.length !== 1 || rc[0] === rb[0]) return null;
+    if (comps.some((c) => c !== q && c !== src && c !== rc[0] && c !== rb[0])) return null;
+    return { q, src, rc: rc[0], rb: rb[0], collector, base, emitter, supply, ground };
+  }
+
+  function renderBjtStage(T, O) {
+    const W = 620, H = 430;
+    const xSrc = 112, xBase = 297, xRB = 318, xQ = 420, xRC = 420;
+    const yTop = 76, ySrc = 220, yBase = 258, yRC = 141, yQ = 258, yGnd = 350;
+    const baseLeft = xRB - 21, baseRight = xRB + 21;
+    const cPin = { x: xQ + 8, y: yQ - 14 };
+    const bPin = { x: xQ - 16, y: yQ };
+    const ePin = { x: xQ + 8, y: yQ + 14 };
+    const path = (pts) => {
+      const d = pts.map((p, i) => (i ? 'L ' : 'M ') + p.x + ' ' + p.y).join(' ');
+      return `<path d="${d}" stroke="var(--wire)" stroke-width="1.9" fill="none" stroke-linejoin="round"/>`;
+    };
+    const dot = (x, y) => `<circle cx="${x}" cy="${y}" r="3" fill="var(--wire)"/>`;
+    const halo = 'paint-order="stroke" stroke="#0b1119" stroke-width="3.4" stroke-linejoin="round"';
+    let wires = '', glyphs = '', labels = '';
+
+    // Shared supply and return rails. RB and RC each connect to the same vcc;
+    // Q1's collector and emitter land on their actual transistor pins.
+    wires += path([{ x: xSrc, y: yTop }, { x: xRC, y: yTop }]);
+    wires += path([{ x: xSrc, y: yTop }, { x: xSrc, y: ySrc - 21 }]);
+    wires += path([{ x: xSrc, y: ySrc + 21 }, { x: xSrc, y: yGnd }]);
+    wires += path([{ x: xSrc, y: yGnd }, { x: xQ, y: yGnd }]);
+    wires += path([{ x: xBase, y: yTop }, { x: xBase, y: yBase }]);
+    wires += path([{ x: baseRight, y: yBase }, bPin]);
+    wires += path([{ x: xRC, y: yTop }, { x: xRC, y: yRC - 21 }]);
+    wires += path([{ x: xRC, y: yRC + 21 }, { x: xRC, y: cPin.y }, cPin]);
+    wires += path([ePin, { x: ePin.x, y: yGnd }, { x: xQ, y: yGnd }]);
+
+    // The supply source, bias resistors, and NPN transistor.
+    glyphs += `<g transform="translate(${xSrc} ${ySrc}) rotate(90)" data-id="${esc(T.src.id)}" data-type="vsource">${G.vsource(T.src)}</g>`;
+    glyphs += `<g transform="translate(${xRB} ${yBase})" data-id="${esc(T.rb.id)}" data-type="resistor">${G.resistor(T.rb)}</g>`;
+    glyphs += `<g transform="translate(${xRC} ${yRC}) rotate(90)" data-id="${esc(T.rc.id)}" data-type="resistor">${G.resistor(T.rc)}</g>`;
+    glyphs += `<g transform="translate(${xQ} ${yQ})" data-id="${esc(T.q.id)}" data-type="bjt">${G.bjt(T.q)}</g>`;
+
+    // Explicit junction dots make the shared supply and emitter return legible.
+    wires += dot(xSrc, yTop) + dot(xBase, yTop) + dot(xRC, yTop) + dot(xQ, yGnd);
+    wires += path([{ x: xQ, y: yGnd }, { x: xQ, y: yGnd + 10 }]);
+    glyphs += `<g transform="translate(${xQ} ${yGnd + 10})">${G.gnd()}</g>`;
+
+    if (O.showValues !== false) {
+      const put = (x, y, text, anchor = 'middle', fill = 'var(--label)') => {
+        if (!text) return;
+        labels += `<text x="${x}" y="${y}" font-size="11" text-anchor="${anchor}" ${halo} fill="${fill}">${esc(text)}</text>`;
+      };
+      put(xSrc + 23, ySrc - 4, valueLabel(T.src), 'start');
+      put(xSrc + 23, ySrc + 9, T.src.id, 'start', 'var(--label-dim)');
+      put(xRB, yBase - 24, valueLabel(T.rb));
+      put(xRB, yBase - 11, T.rb.id, 'middle', 'var(--label-dim)');
+      put(xRC + 24, yRC - 3, valueLabel(T.rc), 'start');
+      put(xRC + 24, yRC + 10, T.rc.id, 'start', 'var(--label-dim)');
+      put(xQ + 35, yQ - 6, valueLabel(T.q), 'start');
+      put(xQ + 35, yQ + 8, T.q.id, 'start', 'var(--label-dim)');
+    }
+    if (O.showNodeLabels !== false) {
+      const putNode = (x, y, text, anchor = 'middle') => {
+        labels += `<text x="${x}" y="${y}" font-size="10" text-anchor="${anchor}" ${halo} fill="var(--label-dim)">${esc(String(text))}</text>`;
+      };
+      putNode(xSrc, yTop - 10, T.supply);
+      putNode((baseRight + bPin.x) / 2, yBase - 10, T.base);
+      putNode(xQ + 21, yRC + 72, T.collector, 'start');
+      putNode(xQ + 14, yGnd + 25, T.ground, 'start');
+    }
+
+    const svg = `<svg xmlns="${NS}" viewBox="0 0 ${W} ${H}" width="100%"
+      class="cl-schematic" preserveAspectRatio="xMidYMid meet"
+      style="--wire:#d7e2ef;--glyph-fill:#0d1622;--label:#cfe0f2;--label-dim:#7d93ad">
+      <rect width="${W}" height="${H}" fill="transparent"/>
+      ${wires}${glyphs}${labels}
+    </svg>`;
+    return { svg, layout: { comps: [], width: W, height: H, bjt: true } };
+  }
+
   function renderAmp(circuit, A, O) {
     const W = 640, H = 430;
     const gnd = /^(gnd|0|ground)$/i.test(A.src.to) ? A.src.to : A.src.from;
@@ -636,6 +820,8 @@
     const O = Object.assign({ showValues: true, showNodeLabels: true }, opts || {});
     const B = bridgeParts(circuit);
     if (B) return renderBridge(circuit, B, O);
+    const T = bjtStage(circuit);
+    if (T) return renderBjtStage(T, O);
     const A = ampStage(circuit);
     if (A) return renderAmp(circuit, A, O);
     /* Prefer the netlist engine: it keeps each part on its own two nodes, so
@@ -718,15 +904,18 @@
       const g2 = { x: x + ux * half, y: y + uy * half };
 
       if (ownOrient === 'bjtdown') {
-        // collector enters from the top, emitter leaves at the bottom
-        wires += `<path d="M ${a.x} ${a.y} L ${x + flip * 8} ${y - 14}" stroke="var(--wire)" stroke-width="1.9" fill="none"/>`;
-        wires += `<path d="M ${x + flip * 8} ${y + 14} L ${b.x} ${b.y}" stroke="var(--wire)" stroke-width="1.9" fill="none"/>`;
-        // the base pin is drawn on the side its node actually sits on, so the
-        // wire never has to cross the symbol
-        const bn = c.pins ? (c.pins.b || c.pins.base) : null;
+        /* a/b are the body's drawing axis, not the electrical pins. Route each
+           BJT terminal from its real named node to the symbol's actual pin, or
+           the collector and emitter wires stop beside the transistor and the
+           drawing silently describes an open circuit. */
+        const cp = { x: x + flip * 8, y: y - 14 };
+        const ep = { x: x + flip * 8, y: y + 14 };
+        wires += `<path d="${route(cp, nodeA_)}" stroke="var(--wire)" stroke-width="1.9" fill="none"/>`;
+        wires += `<path d="${route(ep, nodeB_)}" stroke="var(--wire)" stroke-width="1.9" fill="none"/>`;
+        const bn = c.pins ? (c.pins.b || c.pins.base || c.pins.gate) : null;
         if (bn) {
           const q = pos(bn);
-          wires += `<path d="${route(q, { x: x - flip * 16, y: y })}" stroke="var(--wire)" stroke-width="1.9" fill="none"/>`;
+          wires += `<path d="${route({ x: x - flip * 16, y: y }, q)}" stroke="var(--wire)" stroke-width="1.9" fill="none"/>`;
         }
       } else if (ownOrient === 'opright') {
         wires += `<path d="${route(a, { x: x - 15, y: y })}" stroke="var(--wire)" stroke-width="1.9" fill="none"/>`;
@@ -908,21 +1097,39 @@
         if (done.has(n)) return;
         done.add(n);
         const above = q.y < (yTop + yBot) / 2;
-        const tx = q.x + (p.vertical ? 0 : 0);
+        /* A ladder part carries its value and reference to its RIGHT, at
+           (x+24, y-1) and (x+24, y+11). Naming a net at the same terminal
+           therefore printed the name through the value. Net names go to the
+           LEFT of the terminal, clear of that block. */
+        const tx = q.x;
         const ty = above ? q.y - 12 : q.y + 18;
         nodesSvg += `<text x="${tx}" y="${ty}" font-size="10" text-anchor="middle"
           paint-order="stroke" stroke="#0b1119" stroke-width="3.2"
           fill="var(--label-dim)">${esc(String(n))}</text>`;
       };
       for (const p of comps) {
-        /* the inner node of a rung is named at the rung's own mid-height, where
-           the wire it belongs to actually is */
+        /* The inner node of a rung is named at that net's own position — the
+           junction where its parts meet — not at the part that happens to be
+           visited first. Labelling it at p.x/p.y put `vout` on R1's body, on
+           top of the "1kΩ" value, and because placeLabel claims a name the
+           first time it sees it, that wrong spot was also the one that stuck. */
         if (p.vertical && p.inner && p.inner !== supply && p.inner !== ground) {
-          placeLabel(p.inner, p, { x: p.x, y: p.y });
+          const at = L && L.posById ? L.posById[p.inner] : null;
+          placeLabel(p.inner, p, at || { x: p.x, y: p.y });
         }
+        /* Name a net ON THE WIRE that carries it, not at the part.
+         *
+         * A ladder part is drawn with its value and reference to its right at
+         * (x+24, y-1) and (x+24, y+11), and its own body is 26px either side of
+         * its centre. Labelling at a terminal therefore put the net name inside
+         * the glyph or through the value — R1 read "vout1kΩ". A net name belongs
+         * where the net is: above its wire, at the layout's own position for
+         * that net, which `posById` reports for the ladder engine too. */
         for (const n of [p.na, p.nb]) {
           if (!n || n === supply || n === ground) continue;
-          const q = p.vertical ? { x: p.x, y: p.y } : { x: p.x, y: p.y };
+          if (done.has(n)) continue;
+          const at = L && L.posById ? L.posById[n] : null;
+          const q = at || (p.vertical ? { x: p.x, y: p.y } : { x: p.x, y: p.y });
           placeLabel(n, p, q);
         }
       }
