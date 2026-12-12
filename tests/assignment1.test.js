@@ -116,8 +116,18 @@ function runLogic() {
     const hi = { x: Math.max(n1.x, n2.x) + 40, y: Math.max(n1.y, n2.y) + 40 };
     return p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y;
   };
+  const pairCounts = {};
+  for (const p of L.comps) {
+    const key = [p.na, p.nb].sort().join('~');
+    pairCounts[key] = (pairCounts[key] || 0) + 1;
+  }
   let stray = 0;
   for (const p of L.comps) {
+    const key = [p.na, p.nb].sort().join('~');
+    /* Parallel parts deliberately receive separate columns so their bodies
+       do not overlap; they cannot both sit on the straight node-to-node
+       segment. The browser regression already applies this exception. */
+    if (pairCounts[key] > 1) continue;
     const A = p.leadA, B = p.leadB;
     if (!between({ x: p.x, y: p.y }, A, B)) stray++;
   }
