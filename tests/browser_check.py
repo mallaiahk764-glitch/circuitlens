@@ -98,9 +98,16 @@ def main():
           const L = CL.schematic.chooseLayout(st.circuit, {});
           const sc = CL.three.buildScene(st.circuit, L, st.reading);
           const S = sc.S, H = sc.boardH;
+          /* Map layout space to board space the way the 3D layer does: from the
+             layout's extent midpoint. Using width/2 put the sample in the wrong
+             place once the canvas started fitting its content, and every part
+             measured as having no body. */
+          const ex = L.extent || { x0: 0, y0: 0, x1: L.width, y1: L.height };
+          const M = 16;
+          const midX = ((ex.x0 - M) + (ex.x1 + M)) / 2, midZ = ((ex.y0 - M) + (ex.y1 + M)) / 2;
           const out = [];
           for (const p of L.comps) {
-            const bx = (p.x - L.width / 2) * S, bz = (p.y - L.height / 2) * S;
+            const bx = (p.x - midX) * S, bz = (p.y - midZ) * S;
             let n = 0;
             for (const f of sc.faces) {
               let fx = 0, fz = 0;
@@ -408,7 +415,8 @@ def main():
               acct['nameShown'] and acct['confirmShown'])
         check('registering from the form signs the user in', acct['mode'] == 'signed-in', acct['mode'])
         check('the header shows the account name', acct['name'] == 'Mallaiah', acct['name'])
-        check('the admin email gets the Admin badge', acct['badgeShown'] and acct['isAdmin'])
+        check('a local profile cannot claim the Admin badge by email',
+              not acct['badgeShown'] and not acct['isAdmin'])
 
         # A reload must keep the session (the token is stored, the password is not).
         pg.reload(wait_until='load')
@@ -418,7 +426,8 @@ def main():
           badge: !document.querySelector('#acctBadge').hidden,
           mode: CL.auth.state().mode
         })""")
-        check('the session survives a reload', reloaded['mode'] == 'signed-in' and reloaded['badge'])
+        check('the local session survives reload without gaining admin rights',
+              reloaded['mode'] == 'signed-in' and not reloaded['badge'])
         check('and the password is not in storage',
               'circuit123' not in pg.evaluate('() => JSON.stringify(localStorage)'))
 
@@ -436,7 +445,8 @@ def main():
         check('a wrong password is refused with a message', bool(wrong['err']), wrong['err'])
         check('and the sheet stays open to try again', wrong['open'])
 
-        # The admin panel lists accounts and offers a reset.
+        # A locally registered account can claim the reserved email; that must
+        # never unlock the device-account admin tools.
         adm = pg.evaluate("""async () => {
           await CL.auth.signInLocal('mallaiahk764@gmail.com', 'circuit123');
           CL.accounts.openDash();
@@ -445,9 +455,9 @@ def main():
                    reset: !!Array.from(document.querySelectorAll('.acct-row button'))
                              .find((b) => /reset/i.test(b.textContent)) };
         }""")
-        check('the admin panel is visible to the admin', adm['shown'])
-        check('the admin panel lists the account', adm['rows'] >= 1, adm['rows'])
-        check('the admin can reset a password', adm['reset'])
+        check('the local owner-email spoof cannot open the admin panel', not adm['shown'])
+        check('the local profile cannot list other device accounts', adm['rows'] == 0, adm['rows'])
+        check('the local profile gets no password-reset action', not adm['reset'])
         pg.evaluate('() => CL.accounts.closeDash()')
 
         # A guest still gets in with no account at all.
@@ -496,6 +506,38 @@ def main():
         check('the app modules are present', built['hasApp'])
         check('the page actually renders dark, not an unstyled shell',
               'rgb(8, 12, 18)' in (built['styled'] or ''), built['styled'])
+        a11y = pg.evaluate("""() => {
+          const fields = [...document.querySelectorAll('input,textarea,select')].filter((e) => {
+            if (e.type === 'hidden') return false;
+            if (e.getAttribute('aria-label') || e.getAttribute('aria-labelledby')) return false;
+            if (e.closest('label')) return false;
+            return !(e.id && document.querySelector('label[for="' + e.id + '"]'));
+          });
+          return { h1: document.querySelectorAll('h1').length,
+                   main: document.querySelectorAll('main').length,
+                   nav: document.querySelectorAll('nav[aria-label]').length,
+                   header: document.querySelectorAll('header').length,
+                   footer: document.querySelectorAll('footer').length,
+                   footerOutsideMain: !!document.querySelector('footer') &&
+                     !!document.querySelector('main') &&
+                     !document.querySelector('main').contains(document.querySelector('footer')),
+                   unnamed: fields.map((e) => e.id || e.type || e.tagName) };
+        }""")
+        check('page exposes one semantic landmark set',
+              all(a11y[k] == 1 for k in ('h1', 'main', 'nav', 'header', 'footer')), a11y)
+        check('footer is a sibling of main, not malformed inside it', a11y['footerOutsideMain'], a11y)
+        check('every form field has an accessible name', not a11y['unnamed'], a11y['unnamed'])
+        touch = b.new_context(viewport={'width': 390, 'height': 844}, is_mobile=True, has_touch=True)
+        tp = touch.new_page()
+        tp.goto(url, wait_until='load')
+        tp.wait_for_timeout(2200)
+        small_taps = tp.evaluate("""() => [...document.querySelectorAll('button,[role=button],input[type=range],a[href]')]
+          .map((e) => ({ e, r: e.getBoundingClientRect() }))
+          .filter(({r}) => r.width && r.height && (r.width < 36 || r.height < 36))
+          .map(({e,r}) => (e.id || e.textContent.trim().slice(0,14) || e.tagName) + ':' +
+            Math.round(r.width) + 'x' + Math.round(r.height));""")
+        check('touch controls meet the 36 px target floor', not small_taps, small_taps[:8])
+        touch.close()
 
         # a bare DC supply must never be turned into a 50 Hz sine
         dc = pg.evaluate("""() => {
@@ -716,7 +758,7 @@ def main():
               /* chooseLayout always returns the netlist engine, so ask which
                  renderer will actually draw this circuit */
               const sp0 = CL.schematic.render(st.circuit, {});
-              const special = !!(sp0.layout && (sp0.layout.bridge || sp0.layout.amp));
+              const special = !!(sp0.layout && (sp0.layout.bridge || sp0.layout.amp || sp0.layout.bjt));
               /* every part must sit on the straight line between its nodes, or
                  its wire cannot reach it */
               /* A part must sit on the straight line between its two nodes,
@@ -749,6 +791,28 @@ def main():
                 sch_bad.append((cid, res))
         check('every part is drawn on the schematic, on its own wire',
               not sch_bad, sch_bad)
+        # The BJT has three real terminals, so a component-body check is not
+        # enough: the drawn collector, base and emitter wires must reach the
+        # actual symbol pins (the prior version stopped both collector and
+        # emitter a few pixels short of Q1).
+        ce_wiring = pg.evaluate("""() => {
+          const c = CL.library.byId('ce-amp').circuit;
+          const r = CL.schematic.render(c, {});
+          const doc = new DOMParser().parseFromString(r.svg, 'image/svg+xml');
+          const paths = [...doc.querySelectorAll('path')].map((p) => p.getAttribute('d') || '');
+          const ids = [...doc.querySelectorAll('[data-id]')].map((e) => e.getAttribute('data-id'));
+          const text = [...doc.querySelectorAll('text')].map((e) => e.textContent || '').join('|');
+          return {
+            renderer: !!(r.layout && r.layout.bjt),
+            parts: ['VCC', 'RC', 'RB', 'Q1'].every((id) => ids.includes(id)),
+            collector: paths.some((d) => d.includes('M 420 162 L 420 244 L 428 244')),
+            base: paths.some((d) => d.includes('M 339 258 L 404 258')),
+            emitter: paths.some((d) => d.includes('M 428 272 L 428 350 L 420 350')),
+            names: ['vcc', 'base', 'collector', 'gnd'].every((n) => text.includes(n))
+          };
+        }""")
+        check('common-emitter schematic lands every named net on the real BJT pin',
+              all(ce_wiring.values()), ce_wiring)
         check('every library circuit draws copper runs',
               all(v > 0 for v in run_totals.values()), run_totals)
 
@@ -800,33 +864,52 @@ def main():
         check('loading the page does not open the tutor', load_state['drawer'] is False)
         check('the AI state line says what will be spent', len(load_state['aiState']) > 20, load_state['aiState'][:60])
 
-        # The spend gate itself: a guest must be refused without a request.
+        # The spend gate itself: exercise guest, device-local, Firebase, quota,
+        # and own-key paths without sending a provider request.
         gate = pg.evaluate("""() => ({
-          hasShared: !!(window.CL_DEFAULT_KEY),
-          blockedGuest: CL.ui.aiBlocked(),
+          hasShared: window.CL_SHARED_AI_ENABLED === true,
+          blocked: CL.ui.aiBlocked(),
           cap: CL.ui.capLeft()
         })""")
         if not gate['hasShared']:
-          check('a keyless build has no shared key to guard', gate['blockedGuest'] == '', gate['blockedGuest'])
+          check('no-key build does not pretend to have shared AI', gate['blocked'] == '', gate['blocked'])
           check('a keyless build still simulates', pg.evaluate("() => !!CL.ui.State.reading"))
-        else:
-          check('a guest is blocked from the shared key', gate['blockedGuest'] == 'signin', gate['blockedGuest'])
-          check('the shared key starts with a full daily allowance', gate['cap'] > 0, gate['cap'])
-          # exhaust it and confirm the reason changes, without any network call
-          pg.evaluate("""() => { const d = new Date().toISOString().slice(0,10);
-            CL.auth.register('gate@test.dev','testpass123','Gate');
-            localStorage.setItem('cl_ai_day', JSON.stringify({day:d, used:999})); }""")
-          pg.wait_for_timeout(1200)
-          after = pg.evaluate("() => CL.ui.aiBlocked()")
-          check('a used-up allowance blocks even a signed-in student', after == 'cap', after)
-          # A student's own key must bypass both rules.
-          own = pg.evaluate("""() => {
-            localStorage.setItem('cl_key','sk-ant-OWNKEYabcdefghijklmnopqrst');
-            CL.ui.State.key = 'sk-ant-OWNKEYabcdefghijklmnopqrst';
-            return { blocked: CL.ui.aiBlocked(), usingShared: CL.ui.usingDefaultKey() };
-          }""")
-          check('a student key bypasses the shared-key rules',
-                own['blocked'] == '' and own['usingShared'] is False, json.dumps(own))
+
+        shared_gate = pg.evaluate("""async () => {
+          const original = window.CL_SHARED_AI_ENABLED;
+          window.CL_SHARED_AI_ENABLED = true;
+          CL.ui.State.key = '';
+          localStorage.removeItem('cl_key');
+          CL.auth.Auth.configured = false;
+          CL.auth.Auth.user = null;
+          const guest = CL.ui.aiBlocked();
+          await CL.auth.register('gate@test.dev', 'testpass123', 'Gate');
+          const localProfile = CL.ui.aiBlocked();
+          const localUid = CL.auth.state().user.uid;
+          CL.auth.Auth.configured = true;
+          CL.auth.Auth.user = { uid: 'firebase-test-uid', email: 'gate@test.dev', emailVerified: true, local: false };
+          const signedIn = CL.ui.aiBlocked();
+          const day = new Date().toISOString().slice(0,10);
+          localStorage.setItem('cl_ai_day', JSON.stringify({ day, used: 999 }));
+          const exhausted = CL.ui.aiBlocked();
+          localStorage.setItem('cl_key', 'sk-ant-OWNKEYabcdefghijklmnopqrst');
+          CL.ui.State.key = 'sk-ant-OWNKEYabcdefghijklmnopqrst';
+          const own = { blocked: CL.ui.aiBlocked(), usingShared: CL.ui.usingDefaultKey() };
+          window.CL_SHARED_AI_ENABLED = original;
+          CL.auth.Auth.configured = false;
+          CL.auth.Auth.user = null;
+          CL.auth.Auth.guest = true;
+          CL.ui.State.key = '';
+          localStorage.clear();
+          return { guest, localProfile, localUid, signedIn, exhausted, own };
+        }""")
+        check('shared AI blocks a guest', shared_gate['guest'] == 'signin', shared_gate)
+        check('device-local accounts cannot authorize shared AI',
+              shared_gate['localProfile'] == 'signin' and shared_gate['localUid'].startswith('local:'), shared_gate)
+        check('Firebase identity opens shared AI while allowance remains', shared_gate['signedIn'] == '', shared_gate)
+        check('server-side identity path reaches the daily-cap check', shared_gate['exhausted'] == 'cap', shared_gate)
+        check('a student-owned key bypasses shared-key gates',
+              shared_gate['own']['blocked'] == '' and shared_gate['own']['usingShared'] is False, shared_gate)
         pg.evaluate("() => { localStorage.clear(); }")
         pg.reload(wait_until='load')
         pg.wait_for_timeout(1800)
