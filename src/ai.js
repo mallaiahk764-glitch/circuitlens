@@ -5,7 +5,7 @@
  *
  *   provider(key):  AIza...      -> gemini
  *                   sk-ant-...   -> anthropic
- *                   gsk_...      -> groq (not vision-capable, reuse chat only)
+ *                   gsk_...      -> groq (text/chat only; no photo input)
  *                   otherwise    -> openai
  *
  * Exposes: CL.ai.read(imageDataUrl, hint)  -> {ok, circuit, title, topic, explanation, provider}
@@ -91,10 +91,15 @@
     return k;
   }
 
-  /* Never refuse a key on its prefix. Google now issues AQ.Ab8… keys as well as AIza…,
-     and unknown/enterprise formats exist for every provider. Route by what we can
-     recognise, and let the provider itself reject a bad key with its own message. */
+  /* A private sentinel selects the authenticated same-origin server proxy. It
+     is a route marker only, never a provider credential and never sent outside
+     the app. Student-supplied keys continue to go directly to their provider. */
+  var SHARED_ROUTE = '__circuitlens_shared_gemini__';
+
+  /* Never refuse a user key on its prefix. Route known formats to their
+     provider and let the provider itself reject a bad key with its own message. */
   function providerOf(key) {
+    if (key === SHARED_ROUTE) return 'gemini';
     var k = cleanKey(key);
     if (!k) return '';
     if (/^sk-ant-/i.test(k)) return 'anthropic';
@@ -111,50 +116,37 @@
   }
 
   /* ---------------------------- which key? ------------------------------
-   * The site ships with a default key so every online feature works before a
-   * student pastes anything. Visiting the page once does not commit anyone to
-   * it: a student's own key, when saved, always outranks the default.
-   *
-   * Precedence:
-   *   1. the student's own saved key (localStorage cl_key, or the one passed in)
-   *   2. cl_default_key, which ui.js fills from TWO sources in this order —
-   *      its own "Try the demo key" opt-in, then window.CL_DEFAULT_KEY
-   *      (the key the site is built with)
-   *   3. '' — which every caller already handles by explaining what to do.
-   *
-   * A key in the shipped page is readable by anyone; that is accepted and
-   * bounded by the sign-in gate and a per-account daily cap built in ui.js.
-   * The cap is what actually protects the quota — never rely on the key
-   * being hard to find.
+   * A site's shared key is never embedded in the public HTML. When the owner
+   * explicitly enables the backend, the marker below routes requests through
+   * /api/ai, which verifies a Firebase ID token and enforces a Firestore quota.
+   * A student's own saved/pasted key still takes precedence and stays in the
+   * browser-to-provider path.
    */
-  var DEFAULT_KEY_SLOT = 'cl_default_key';
+  function sharedEnabled() { return root.CL_SHARED_AI_ENABLED === true; }
 
   function defaultKey() {
-    try {
-      var mine = cleanKey(localStorage.getItem(DEFAULT_KEY_SLOT));
-      if (mine) return mine;
-    } catch (e) {}
-    try {
-      if (root.CL_DEFAULT_KEY) return cleanKey(root.CL_DEFAULT_KEY);
-    } catch (e) {}
-    return '';
+    return sharedEnabled() ? SHARED_ROUTE : '';
   }
 
   function useKey(key) {
-    var k = cleanKey(key);
-    if (!k) return '';
-    if (providerOf(k) === 'groq') return '';   /* chat-only provider, cannot read photos */
-    return k;
+    if (key === SHARED_ROUTE) return SHARED_ROUTE;
+    /* Keep any pasted key as the selected key. If its provider cannot handle a
+       particular task (e.g. Groq vision), report that; never silently spend
+       the site's shared quota instead. */
+    return cleanKey(key);
   }
 
-  /* The single funnel used by every online call. */
+  /* The single funnel used by every online call. The shared route marker is
+     deliberately not a secret and cannot be used as a provider credential. */
   function resolveKey(key) {
     var mine = useKey(key);
-    if (mine) return mine;
-    return useKey(defaultKey());
+    if (mine && mine !== SHARED_ROUTE) return mine;
+    if (mine === SHARED_ROUTE) return SHARED_ROUTE;
+    return defaultKey();
   }
 
-  function hasDefault() { return !!resolveKey(''); }
+  function hasDefault() { return sharedEnabled(); }
+  function isSharedKey(key) { return key === SHARED_ROUTE; }
 
   /* Pull a JSON object out of a model reply.
    *
@@ -505,12 +497,42 @@
       return r.text().then(function (t) {
         if (!r.ok) {
           var msg = t.slice(0, 300);
-          try { var j = JSON.parse(t); msg = (j.error && (j.error.message || j.error)) || msg; } catch (e) {}
+          try { var j = JSON.parse(t); msg = (j.message || (j.error && (j.error.message || j.error))) || msg; } catch (e) {}
           var err = new Error(r.status + ' ' + msg);
           err.status = r.status;
           throw err;
         }
         try { return JSON.parse(t); } catch (e) { return { raw: t }; }
+      });
+    });
+  }
+
+  function postShared(body) {
+    if (!CL.auth || typeof CL.auth.getIdToken !== 'function') {
+      return Promise.reject(new Error('Sign in with Google before using shared AI.'));
+    }
+    return CL.auth.getIdToken().then(function (token) {
+      return fetch('/api/ai', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+        body: JSON.stringify(body)
+      });
+    }).then(function (res) {
+      return res.text().then(function (text) {
+        var data = {};
+        try { data = JSON.parse(text); } catch (e) {}
+        if (!res.ok || !data.ok) {
+          if (data.error === 'daily-limit' && CL.ui && CL.ui.recordSharedQuota) {
+            CL.ui.recordSharedQuota({ dailyRemaining: 0 });
+          }
+          var message = data.message || data.error || text.slice(0, 240) || 'Shared AI request failed.';
+          var err = new Error(res.status + ' ' + message);
+          err.status = res.status;
+          err.code = data.error || '';
+          throw err;
+        }
+        if (data.quota && CL.ui && CL.ui.recordSharedQuota) CL.ui.recordSharedQuota(data.quota);
+        return data;
       });
     });
   }
@@ -587,8 +609,10 @@
      cache, then whatever the key listed. */
   function candidatesFrom(listed, pref) {
     var seen = {}, out = [];
+    var explicitPro = pref === GEMINI_PREF_PRO;
+    var allowed = explicitPro ? /(?:pro|flash)/i : /flash/i;
     (pref || GEMINI_PREF).concat([cachedModel()], listed || []).forEach(function (m) {
-      if (!m || seen[m]) return;
+      if (!m || !allowed.test(m) || seen[m]) return;
       seen[m] = 1; out.push(m);
     });
     return out;
@@ -712,6 +736,19 @@
     });
   }
 
+  function groq(key, partsText, dataUrl, opts) {
+    if (dataUrl) return Promise.reject(new Error('Groq keys do not read photos here. Use your Google Gemini, OpenAI, or Claude key for image input.'));
+    return post('https://api.groq.com/openai/v1/chat/completions', {
+      model: 'llama-3.3-70b-versatile',
+      temperature: 0.15,
+      response_format: (opts && opts.json === false) ? undefined : { type: 'json_object' },
+      messages: [{ role: 'user', content: partsText }]
+    }, { Authorization: 'Bearer ' + key }).then(function (d) {
+      var text = (d.choices && d.choices[0] && d.choices[0].message && d.choices[0].message.content) || '';
+      return { text: text, provider: 'groq', model: 'llama-3.3-70b-versatile' };
+    });
+  }
+
   function anthropic(key, partsText, dataUrl) {
     var content = [];
     if (dataUrl) {
@@ -735,6 +772,15 @@
 
   function complete(key, prompt, dataUrl, opts) {
     key = resolveKey(key);
+    if (isSharedKey(key)) {
+      return postShared({
+        task: 'complete',
+        prompt: String(prompt || ''),
+        image: dataUrl || undefined,
+        json: !(opts && opts.json === false),
+        depth: opts && (opts.depth === 'deep' || opts.depth === 'pro') ? 'deep' : 'flash'
+      });
+    }
     var p = providerOf(key);
     if (p === 'gemini') {
       var parts = [{ text: prompt }];
@@ -745,6 +791,7 @@
       return gemini(key, parts, opts);
     }
     if (p === 'anthropic') return anthropic(key, prompt, dataUrl);
+    if (p === 'groq') return groq(key, prompt, dataUrl, opts);
     if (p === 'openai') return openai(key, prompt, dataUrl, opts);
     return Promise.reject(new Error(
       'That key was not usable. Paste a Google Gemini key (starts with AIza) and press Save again.'
@@ -867,6 +914,16 @@
     });
     var cb = function (piece, full) { try { onText && onText(piece, full); } catch (e) {} };
 
+    if (isSharedKey(key)) {
+      return postShared({
+        task: 'chat', prompt: system, messages: history, question: question,
+        depth: depth === 'deep' || depth === 'pro' ? 'deep' : 'flash'
+      }).then(function (out) {
+        cb(out.text || '', out.text || '');
+        return out;
+      });
+    }
+
     if (p === 'gemini') {
       var contents = history.map(function (m) {
         return { role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] };
@@ -889,6 +946,17 @@
         'anthropic-dangerous-direct-browser-access': 'true'
       }, cb).then(function (text) {
         return { ok: true, text: text, provider: 'anthropic', model: 'claude-sonnet-4-5' };
+      });
+    }
+    if (p === 'groq') {
+      return streamPost('https://api.groq.com/openai/v1/chat/completions', {
+        model: 'llama-3.3-70b-versatile',
+        temperature: depth === 'deep' ? 0.3 : 0.4,
+        stream: true,
+        messages: [{ role: 'system', content: system }].concat(history)
+          .concat([{ role: 'user', content: question }])
+      }, { Authorization: 'Bearer ' + key }, cb).then(function (text) {
+        return { ok: true, text: text, provider: 'groq', model: 'llama-3.3-70b-versatile' };
       });
     }
     /* openai-shaped */
@@ -1069,6 +1137,8 @@
 
   CL.ai = { scalar, num,
     providerOf: providerOf,
+    sharedEnabled: sharedEnabled,
+    isSharedKey: isSharedKey,
     cleanKey: cleanKey,
     resolveKey: resolveKey,
     defaultKey: defaultKey,
