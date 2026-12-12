@@ -262,29 +262,33 @@
 
   /* ------------------------- who may spend AI? --------------------------
    * Rules, in order:
-   *   - a student with their OWN key can always use AI, even signed out;
-   *   - the site's built-in key costs money, so it needs a signed-in account
-   *     and a small daily allowance, counted per account in this browser.
-   * The count lives in localStorage, so clearing it is possible — the cap is
-   * a speed bump against a shared classroom, not a bank vault. Say so rather
-   * than pretending otherwise.
+   *   - a student with their OWN key can use AI, even signed out;
+   *   - the shared key needs a Firebase-authenticated identity and a daily
+   *     allowance. A device-local profile is not an identity the server can
+   *     verify, so it must not unlock shared quota.
+   * This browser keeps a friendly remaining-count display, but the shared-key
+   * API independently verifies Firebase identity and atomically enforces the
+   * same daily limit plus a per-minute burst limit in Firestore.
    */
   const CAP_KEY = 'cl_ai_day';
   const CAP_PER_DAY = 40;
 
   function usingDefaultKey() {
-    return !State.key && !!(CL.ai && CL.ai.hasDefault && CL.ai.hasDefault());
+    if (!CL.ai || !CL.ai.resolveKey) return false;
+    const resolved = CL.ai.resolveKey(State.key);
+    return CL.ai.isSharedKey ? CL.ai.isSharedKey(resolved) :
+      (!State.key && !!(CL.ai.hasDefault && CL.ai.hasDefault()));
   }
 
   function signedIn() {
-    /* accounts.js keeps its state as CL.accounts.S.state. An earlier version
-       of this function read CL.accounts.state, which does not exist, and the
-       try/catch-shaped guard made it return false forever — a signed-in
-       student would have been told to sign in. Check both homes. */
-    const fromAccounts = CL.accounts && CL.accounts.S && CL.accounts.S.state;
-    if (fromAccounts && fromAccounts.user && fromAccounts.user.uid) return true;
-    const fromAuth = CL.auth && CL.auth.state;
-    return !!(fromAuth && fromAuth.user && fromAuth.user.uid);
+    /* Only a Firebase identity is suitable for a shared-key gate. Local
+       email/password profiles live in localStorage and can be invented or
+       reset by anyone in this browser; treating their `local:<email>` uid as
+       proof of identity made shared usage trivially self-authorisable. */
+    const fromAuth = CL.auth && typeof CL.auth.state === 'function' ? CL.auth.state() : null;
+    const user = fromAuth && fromAuth.user;
+    return !!(fromAuth && fromAuth.configured && user && user.uid && user.emailVerified === true &&
+      !user.local && !String(user.uid).startsWith('local:'));
   }
 
   function today() { return new Date().toISOString().slice(0, 10); }
@@ -298,7 +302,16 @@
 
   function capLeft() {
     const c = capRead();
-    return Math.max(0, CAP_PER_DAY - (c.used || 0));
+    const used = Number(c.used);
+    return Math.max(0, CAP_PER_DAY - (Number.isFinite(used) && used > 0 ? used : 0));
+  }
+
+  function recordSharedQuota(quota) {
+    const remaining = Number(quota && quota.dailyRemaining);
+    if (!Number.isFinite(remaining)) return;
+    const left = Math.max(0, Math.min(CAP_PER_DAY, Math.floor(remaining)));
+    try { localStorage.setItem(CAP_KEY, JSON.stringify({ day: today(), used: CAP_PER_DAY - left })); } catch (e) {}
+    paintAiState();
   }
 
   /* Why the shared key cannot be spent right now, or '' when it can.
@@ -871,7 +884,7 @@
   function refresh3D(rebuild) {
     const svg = $('#view3d');
     if (!svg || !State.circuit) return;
-    const layout = CL.schematic.chooseLayout(State.circuit, {});   /* same board as the schematic */
+    const layout = CL.schematic.chooseLayout(State.circuit, {});   /* PCB layout */
     sceneCache = CL.three.buildScene(State.circuit, layout, State.reading);
     /* Tell the student the truth about what they are looking at: if the netlist
        does not balance, the animation would be fiction, so we say so. */
@@ -1034,8 +1047,8 @@
       return `<tr data-i="${i}">
         <td class="mono">${esc(c.id)}</td>
         <td>${esc(kindName(c.type))}</td>
-        <td>${showValue ? `<input type="text" class="cv" value="${val !== undefined ? val : ''}" data-id="${esc(c.id)}">` : ''}
-            ${showVbr ? `<input type="text" class="cv" value="${c.vbr !== undefined ? c.vbr : 5.1}" data-id="${esc(c.id)}">` : ''}</td>
+        <td>${showValue ? `<input type="text" class="cv" aria-label="Value of ${esc(c.id)}" value="${val !== undefined ? val : ''}" data-id="${esc(c.id)}">` : ''}
+            ${showVbr ? `<input type="text" class="cv" aria-label="Breakdown voltage of ${esc(c.id)}" value="${c.vbr !== undefined ? c.vbr : 5.1}" data-id="${esc(c.id)}">` : ''}</td>
         <td class="mono small">${esc(c.from && c.to ? c.from + '→' + c.to : Object.entries(c.pins || {}).map(([k, v]) => k + ':' + v).join(' '))}</td>
       </tr>`;
     }).join('');
@@ -1174,7 +1187,7 @@
   function paintAiState() {
     const el = $('#aiState');
     if (!el) return;
-    if (State.key) {
+    if (State.key && !(CL.ai.isSharedKey && CL.ai.isSharedKey(CL.ai.resolveKey(State.key)))) {
       const p = CL.ai.providerOf(State.key);
       el.textContent = 'Using your own ' + CL.ai.providerName(p) + ' key on this device. ' +
         'The library below still works without it.';
@@ -1252,7 +1265,7 @@
     shrinkImage, heartbeat, stopHeartbeat,
     /* Shared-key rules the tutor and any future caller must obey. */
     spendAi, aiBlocked, capLeft: () => capLeft(), usingDefaultKey: () => usingDefaultKey(),
-    paintAiState,
+    recordSharedQuota, paintAiState,
     /* Open a record straight from the saved store (accounts.openSaved). */
     loadSaved(rec) {
       if (!rec || !rec.circuit) return;
