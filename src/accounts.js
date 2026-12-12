@@ -408,9 +408,8 @@
       note.appendChild(list);
 
       note.appendChild(el('p', 'admin-fine',
-        'A static page can only manage accounts created in this browser. ' +
-        'To sign in across devices with Google, the site owner has to switch it on once — ' +
-        'the same admin email then carries over to the cloud library.'));
+        'This panel only manages device-local profiles in this browser. ' +
+        'Google sign-in is a separate identity; local email/password profiles are never cloud accounts.'));
     }
   }
 
