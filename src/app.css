@@ -77,7 +77,11 @@ h3 { font-size: 14.5px; color: var(--ink); }
 
 /* ---------------------------- intake zone ----------------------------- */
 .intake { display: grid; grid-template-columns: 1.05fr .95fr; gap: 16px; margin-bottom: 18px; }
-@media (max-width: 900px) { .intake { grid-template-columns: 1fr; } }
+.intake > * { min-width: 0; }
+/* A plain 1fr track keeps its min-content width on phones. The description
+   field's intrinsic width was 397px, so it pushed the 362px intake grid out of
+   the viewport even though the row was stacked. Zero the track minimum. */
+@media (max-width: 900px) { .intake { grid-template-columns: minmax(0, 1fr); } }
 
 #dropzone {
   cursor: pointer; position: relative; overflow: hidden;
@@ -438,6 +442,17 @@ td.small { font-size: 11.5px; color: var(--ink-3); }
 .guest-ribbon[hidden] { display: none; }
 .guest-ribbon .spacer { flex: 1; }
 
+/* On a phone the ribbon's single line of text and its two buttons do not fit
+   across 390px, so the flex row wrapped every child onto its own line and the
+   strip became a tall column of stacked words that pushed the dropzone down.
+   Let it wrap as whole items, and let the sentence take the full first line. */
+@media (max-width: 720px) {
+  .guest-ribbon { flex-wrap: wrap; gap: 8px; font-size: 12px; }
+  .guest-ribbon .spacer { display: none; }
+  .guest-ribbon > span { flex: 1 1 100%; }
+  .guest-ribbon button { flex: 0 0 auto; min-height: 34px; }
+}
+
 /* ---------------------------- auth form ---------------------------- */
 .sheet .tabs { display: flex; gap: 6px; background: #0a1017; border: 1px solid var(--line);
   border-radius: 11px; padding: 4px; margin-bottom: 16px; }
@@ -634,3 +649,55 @@ body.tutor-open .tutor-tab:hover { background: #1a2733; }
 /* no hover on touch screens: show the chip outright, and give it a thumb-sized target */
 @media (hover: none) { .rd-ask { opacity: 1; width: 26px; height: 26px; font-size: 12px; } }
 .rd-ask:hover { border-color: var(--cyan); color: var(--cyan); background: #13232f; }
+
+/* --------------------------- touch targets ---------------------------
+ * Anything a finger has to hit gets at least 36px. The audit found nine
+ * controls under that on a 390px phone: the small pill buttons in the
+ * masthead, the two sliders and the help bubble. 36px is the practical floor
+ * for a fingertip without making the phone layout look like a toy.
+ */
+@media (pointer: coarse) {
+  .btn.tiny, .key-btn, .help-btn, .spin-btn, .top-btn, .chip,
+  .seg button, .sec-ask, .ask-chip, .rd-ask {
+    min-height: 36px; min-width: 36px;
+  }
+  input[type="range"] { height: 36px; }
+  .guest-ribbon button { min-height: 36px; }
+}
+
+/* The drawer is min(430px, 100vw) wide, but its tab slid a hard-coded 430px
+   when the drawer opened. On a 390px phone the drawer is only 390px, so the tab
+   travelled 40px too far and came to rest hanging off the left edge of the
+   drawer, over the library cards behind it. Sliding by the drawer's real width
+   keeps the tab pinned to the drawer's edge at any viewport. */
+@media (max-width: 520px) {
+  body.tutor-open .tutor-tab { transform: translateX(-100vw); }
+}
+
+/* The describe row puts a full sentence of placeholder text next to the Find
+   button. Below 520px the placeholder was being squeezed to a few characters
+   while the button kept its padding, so neither read well. Stack them: the
+   field takes the full width and the button becomes a full-width action. */
+@media (max-width: 520px) {
+  .ask-row { flex-direction: column; align-items: stretch; }
+  .ask-row .btn.primary { width: 100%; }
+}
+
+/* ---------------------- library, on a phone -------------------------
+ * Nine circuits in one horizontal strip works on a wide screen, where most of
+ * the row is visible and the cut-off card at the edge tells you more is there.
+ * On a phone only two and a half fit, so the strip reads as a two-item list and
+ * the rest is invisible. Make it a snapping carousel with a fade at the right
+ * edge so it is obvious the row continues, and give the cards a consistent
+ * width so the snap has something to land on.
+ */
+@media (max-width: 620px) {
+  .library {
+    scroll-snap-type: x mandatory;
+    -webkit-overflow-scrolling: touch;
+    padding-right: 28px;
+    mask-image: linear-gradient(90deg, #000 calc(100% - 28px), transparent);
+    -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 28px), transparent);
+  }
+  .lib { scroll-snap-align: start; flex: 0 0 auto; min-width: 62%; }
+}
