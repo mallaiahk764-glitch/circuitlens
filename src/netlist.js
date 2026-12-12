@@ -108,13 +108,34 @@
       start = isGnd(a) && !isGnd(b) ? b : isGnd(b) && !isGnd(a) ? a : a;
     }
 
-    /* BFS depth from the start node */
+    /* Depth from the source, by BFS — but the ground return must not shortcut
+     * the chain.
+     *
+     * A plain BFS is correct for a mesh. On a SERIES circuit it collapses the
+     * picture: the divider is V1: vin-gnd, R1: vin-vout, R2: vout-gnd, so BFS
+     * puts vin at 0 and both gnd and vout at 1. The board then drew one part
+     * alone in the first column and two in the second, leaving a long empty
+     * stretch of laminate between them and turning a three-part circuit into a
+     * wide ribbon.
+     *
+     * Ground is the RETURN. It belongs at the far end of the chain, so it is
+     * kept out of the BFS frontier and given its own last depth; every other
+     * node keeps the shortest path that does not run through ground.
+     */
+    const gndId = ids.find(isGnd);
     const depth = { [start]: 0 };
     const q = [start];
     while (q.length) {
       const u = q.shift();
-      for (const { n } of adj[u]) if (!(n in depth)) { depth[n] = depth[u] + 1; q.push(n); }
+      for (const { n } of adj[u]) {
+        if (n === gndId) continue;             /* the return does not advance */
+        if (!(n in depth)) { depth[n] = depth[u] + 1; q.push(n); }
+      }
     }
+    /* ground sits one past the deepest real node, so the chain runs INTO it */
+    let deepest = 0;
+    for (const id of ids) if (id !== gndId) deepest = Math.max(deepest, depth[id] || 0);
+    if (gndId !== undefined) depth[gndId] = deepest + 1;
     for (const id of ids) if (!(id in depth)) depth[id] = 0;
 
     /* ground belongs on the last row, not the last column */
@@ -359,8 +380,17 @@
          landed at y=-62 - so that node's name was drawn off-canvas and the
          drawing looked like it had a missing label and a wire going nowhere. */
       const cx2 = (x0 + x1) / 2, cy2 = (y0 + y1) / 2;
-      CFG._w = Math.max(CFG.minW, (x1 - x0) + CFG.padX * 2);
-      CFG._h = Math.max(CFG.minH, (y1 - y0) + CFG.padY * 2 + 60);
+      /* Fit the canvas to the CONTENT with a sensible floor.
+       *
+       * minW/minH are 520x340, sized for a full schematic sheet. On a three-part
+       * circuit that floor was doing real damage: the nodes were centred in a
+       * canvas far bigger than they needed, so `vin` and `vout` sat at y=68 and
+       * `gnd` at y=300 while every part body sat between y=158 and 210. The
+       * board built from those numbers had a long empty band and the schematic
+       * looked stretched. A smaller floor keeps a lone part from filling the
+       * page while letting a small circuit stay compact. */
+      CFG._w = Math.max(300, (x1 - x0) + CFG.padX * 2);
+      CFG._h = Math.max(240, (y1 - y0) + CFG.padY * 2 + 40);
       for (const id of ids) {
         pos[id] = {
           x: pos[id].x - cx2 + CFG._w / 2,
@@ -427,9 +457,13 @@
 
     const xs = []; for (const id of ids) xs.push(pos[id].x);
     const ys = []; for (const id of ids) ys.push(pos[id].y);
-    const width = Math.max(CFG.minW, CFG._w || 0, Math.max(...xs) + CFG.padX, spareX + CFG.padX);
+    /* The canvas is the content's size, floored at something a lone part will
+       not fill. Taking Max(CFG.minW, ...) here reintroduced the 520x340 floor
+       that the centring pass had just fitted the drawing to, so the work above
+       had no effect on the final canvas. */
+    const width = Math.max(300, CFG._w || 0, Math.max(...xs) + CFG.padX, spareX + CFG.padX);
     /* leave room under the rail for the ground symbol, which is drawn below it */
-    const height = Math.max(CFG.minH, Math.max(...ys) + CFG.padY + 46);
+    const height = Math.max(240, CFG._h || 0, Math.max(...ys) + CFG.padY + 46);
 
     /* ---- place the multi-terminal devices ------------------------------
      *
@@ -460,10 +494,18 @@
          space past the last trace. */
       let spot = { x: cx2, y: cy2 };
       const MAXT = 24;
+      /* The spiral is for nudging a body off a PART. It used to run against
+         every placed part with a 96px radius and no idea which part it had hit,
+         so a transistor whose centroid happened to sit near a resistor was
+         pushed 96px away — the ce-amp's Q1 ended up to the right of its own
+         collector net, with the wire running past the symbol and stopping in
+         mid-air. Only nudge off a genuine overlap (bodies are ~56px), and keep
+         the nudge small. */
+      const BODY_R = 56;
       for (let tries = 0; tries < MAXT; tries++) {
         let clash = null;
         for (const q of placed) {
-          if (Math.hypot(q.x - spot.x, q.y - spot.y) < 96) { clash = q; break; }
+          if (Math.hypot(q.x - spot.x, q.y - spot.y) < BODY_R) { clash = q; break; }
         }
         if (!clash) break;
         /* step around the clashing body in a widening spiral, staying in frame */
@@ -546,7 +588,16 @@
           a2.a = { x: a2.a.x + sx, y: a2.a.y + sy };
           a2.b = { x: a2.b.x + sx, y: a2.b.y + sy };
           a2.x += sx; a2.y += sy;
-          a2.leadA = { x: a2.leadA.x, y: a2.leadA.y };   /* nodes stay put */
+          /* Multi-terminal pin anchors belong to the body, unlike the net
+             nodes. Moving a transistor without translating termPts left its
+             copper pads behind at the old location, while the symbol moved. */
+          if (a2.termPts) {
+            for (const role of Object.keys(a2.termPts)) {
+              a2.termPts[role] = { x: a2.termPts[role].x + sx, y: a2.termPts[role].y + sy };
+            }
+          }
+          a2.leadA = { x: a2.leadA.x, y: a2.leadA.y };   /* net nodes stay put */
+          a2.leadB = { x: a2.leadB.x, y: a2.leadB.y };
           moved = true;
         }
       }
