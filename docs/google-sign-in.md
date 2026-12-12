@@ -1,8 +1,9 @@
 # Turning on accounts (Firebase) — 10 minutes, free
 
-CircuitLens ships with accounts **off**: the site works fully as a guest, and
-the sign-in sheet says so honestly. To switch Google sign-in and cloud saving
-on, do this once.
+CircuitLens ships with Google sign-in and cloud saving **unconfigured**. The
+library and browser solver work as a guest; optional email/password profiles
+remain local to one browser. To enable Google identity and per-user cloud
+saving, configure Firebase once:
 
 Everything here happens in a **Firebase project you own**. Nobody else has a
 key to it, and the web config you paste into the page is public by design — it
@@ -68,16 +69,20 @@ service cloud.firestore {
       }
     }
 
-    // Admin read-all. The admin email is the one hard-coded in src/auth.js
-    // (ADMIN_EMAILS). Uncomment ONLY if you accept that the email is asserted
-    // by Google at sign-in — it is, for the token — and that a page cannot
-    // list other users' sub-collections without knowing their uid, which is
-    // why the admin panel in the app reports counts only.
+    // Optional admin read-all. The browser's admin badge is only a UI role;
+    // Firestore rules remain the actual data boundary. If you later add a
+    // server-side admin feature, require a verified Firebase email here too.
     //
     // match /users/{uid}/circuits/{circuitId} {
     //   allow read: if request.auth != null
+    //               && request.auth.token.email_verified == true
     //               && request.auth.token.email == 'mallaiahk764@gmail.com';
     // }
+
+    // Shared-AI usage counters are written only by the server service account.
+    match /circuitlensAiQuotas/{uid} {
+      allow read, write: if false;
+    }
 
     match /{document=**} {
       allow read, write: if false;
@@ -101,34 +106,28 @@ const CONFIG = {
 };
 ```
 
-Then rebuild and publish:
+Then rebuild, run the quality gate, and publish:
 
 ```bash
-# rebuild the single page
-rm -rf /tmp/min3 && mkdir -p /tmp/min3
-for f in solver netlist flow schematic three plot analyses library ai \
-         store auth accounts ui; do
-  node node_modules/.bin/terser src/$f.js -c -m --comments false -o /tmp/min3/$f.js
-done
-python3 tools/build.py
-python3 tools/inline.py
+npm ci
+npm run check
 
-# publish (needs your GitHub token)
-GH_TOKEN=github_pat_xxx python3 tools/publish.py --all
+# Requires a repository write token supplied through the environment.
+GH_TOKEN=... python3 tools/publish.py --all
 ```
 
-## 7. Make yourself the admin
+## 7. Admin role
 
-Already done — `src/auth.js` lists:
+`src/auth.js` currently lists the owner email in `ADMIN_EMAILS`. Only a
+**verified Firebase identity** with that email receives the admin badge and
+local-profile management panel. An email/password profile created in the
+browser—even with the same address—never receives that role. To add another
+owner, add their verified Google email and publish.
 
-```js
-const ADMIN_EMAILS = ['mallaiahk764@gmail.com'];
-```
-
-Sign in with that Google account and the header shows a gold **ADMIN** badge,
-and the dashboard grows an admin panel. To add another admin, put their email
-in that array (and publish). The Firestore rules above are what actually
-protect data; the app's admin badge only controls what the interface offers.
+The panel only manages local profiles in the current browser; it is not a
+cloud user-management or authorization system. Firestore security rules remain
+the actual data boundary. Any future server-side admin feature must authorize
+against verified server-validated identity and explicit server-side policy.
 
 ## 8. Try it
 
