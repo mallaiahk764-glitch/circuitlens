@@ -21,13 +21,20 @@ API = 'https://api.github.com/repos/' + REPO + '/contents/'
 # the repo root). The source template lives in dev/index.html and must never be
 # published to the root: doing so replaces the app with a page that only links
 # to /src/*.js, which 404s on a project-site URL.
-ALL = ['dist/index.html', 'BUILD.md'] + [
+ALL = [
+    'dist/index.html', 'README.md', 'BUILD.md', '.gitignore',
+    'package.json', 'package-lock.json', 'vercel.json', 'dev/index.html',
+    'docs/google-sign-in.md', 'docs/shared-ai.md',
+    'api/ai.js', 'api/explain.js', 'api/read-circuit.js',
+    'api/_lib/ai.js', 'api/_lib/security.js',
+] + [
     'src/' + n + '.js' for n in ('solver', 'netlist', 'flow', 'schematic',
                                  'three', 'plot', 'analyses', 'library', 'ai',
                                  'store', 'auth', 'accounts', 'tutor', 'ui')
-] + ['src/app.css', 'docs/google-sign-in.md'] + [
+] + ['src/app.css'] + [
     'tests/' + n for n in ('nodal_audit.test.js', 'assignment1.test.js',
-                           'accounts.test.js', 'browser_check.py')
+                           'accounts.test.js', 'api_security.test.js',
+                           'browser_check.py', 'site_structure.py')
 ] + ['tools/build.py', 'tools/inline.py', 'tools/publish.py']
 
 
