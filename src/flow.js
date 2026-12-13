@@ -97,9 +97,16 @@
     return x.toExponential(2) + ' A';
   }
 
-  /* which way current really moves through a part: returns [fromNode, toNode] */
+  /* Two-terminal parts use from/to. For an SCR, the main branch current is
+     from anode to cathode; its gate current is reported separately. */
   function dirOf(part, signed) {
-    return signed >= 0 ? [part.from, part.to] : [part.to, part.from];
+    let from = part.from, to = part.to;
+    if (part.type === 'scr') {
+      const pins = part.pins || {};
+      from = pins.anode || pins.a || part.anode || part.a;
+      to = pins.cathode || pins.k || part.cathode || part.k;
+    }
+    return signed >= 0 ? [from, to] : [to, from];
   }
 
   function story(net, currents, ground) {
