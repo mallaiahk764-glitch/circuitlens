@@ -40,6 +40,13 @@
         : `<line x1="6" y1="-9" x2="6" y2="9" stroke="var(--wire)" stroke-width="2.2"/>`;
       return tri + bar;
     },
+    scr() {
+      return `<line x1="-28" y1="0" x2="-8" y2="0" stroke="var(--wire)" stroke-width="1.7"/>
+        <path d="M -8 -10 L 7 0 L -8 10 Z" fill="var(--glyph-fill)" stroke="var(--wire)" stroke-width="1.7"/>
+        <line x1="7" y1="-11" x2="7" y2="11" stroke="var(--wire)" stroke-width="2.3"/>
+        <line x1="7" y1="0" x2="28" y2="0" stroke="var(--wire)" stroke-width="1.7"/>
+        <path d="M 22 20 L 8 6" fill="none" stroke="var(--wire)" stroke-width="1.7"/>`;
+    },
     led(c) {
       const base = G.diode({ type: 'diode' });
       const arrows = `<g stroke="var(--wire)" stroke-width="1.3" fill="none">
@@ -775,7 +782,7 @@
     const per = {};
     const add = (n) => { if (n != null) per[n] = (per[n] || 0) + 1; };
     for (const c of COMPS) {
-      if (c.type === 'bjt' || c.type === 'opamp') {
+      if (c.type === 'bjt' || c.type === 'opamp' || c.type === 'scr') {
         const pn = c.pins || {};
         for (const k of Object.keys(pn)) add(pn[k]);
         continue;
@@ -807,7 +814,7 @@
    */
   function sketchLayout(circuit, opts) {
     const hasMulti = ((circuit && circuit.components) || [])
-      .some((c) => c.type === 'bjt' || c.type === 'opamp');
+      .some((c) => c.type === 'bjt' || c.type === 'opamp' || c.type === 'scr');
     if (hasMulti || isMesh(circuit)) return chooseLayout(circuit, opts);
     let L = null;
     try { L = layout(circuit, opts); } catch (e) { L = null; }
@@ -872,7 +879,7 @@
     for (const p of comps) {
       const { a, b, x, y, vertical, c } = p;
       // multi-terminal devices carry their own orientation
-      const ownOrient = (c.type === 'bjt') ? 'bjtdown' : (c.type === 'opamp') ? 'opright' : null;
+      const ownOrient = (c.type === 'bjt') ? 'bjtdown' : (c.type === 'opamp') ? 'opright' : (c.type === 'scr') ? 'scr' : null;
       /* the glyph must lie along the wire it sits on: a part joining two
          diagonally-placed nodes is drawn as a diagonal, with its leads running
          to the real nodes, instead of being flattened to horizontal and landing
@@ -924,6 +931,16 @@
         const plus = pos(pn['in+'] || pn.plus);
         if (plus) {
           wires += `<path d="${route(plus, { x: x - 15, y: y + 7 })}" stroke="var(--wire)" stroke-width="1.9" fill="none"/>`;
+        }
+      } else if (ownOrient === 'scr') {
+        const roles = ['anode', 'cathode', 'gate'];
+        for (const role of roles) {
+          const pad = p.termPts && p.termPts[role];
+          const netName = p.termNet && p.termNet[role];
+          const node = netName != null ? pos(netName) : null;
+          if (pad && node) {
+            wires += `<path d="${route(pad, node)}" stroke="var(--wire)" stroke-width="1.9" fill="none"/>`;
+          }
         }
       } else {
         if (netMode) {
@@ -1167,6 +1184,7 @@
     }
     if (t === 'isource') return fmtEng(c.value !== undefined ? c.value : c.amp, 'A');
     if (t === 'zener') return 'Vz ' + fmtEng(c.vbr !== undefined ? c.vbr : c.vz, 'V');
+    if (t === 'scr') return 'IGT ' + fmtEng(c.igt !== undefined ? c.igt : 0.005, 'A');
     if (t === 'led') return c.color || 'LED';
     if (t === 'bjt') {
       const b = c.beta !== undefined ? c.beta : c.hfe;
