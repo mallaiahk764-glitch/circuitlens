@@ -284,6 +284,42 @@ def main():
             check('every part sits on the PCB (' + label + ')', not geo['off'], ','.join(geo['off']))
             check('no two bodies overlap (' + label + ')', not geo['tight'], ','.join(geo['tight']))
 
+        # SCR is a genuine three-terminal part in the browser too: its gate
+        # triggers the solver, the schematic draws the gate lead, and the board
+        # carries gate current on its own net without breaking KCL.
+        pg.fill('#describe', 'scr circuit')
+        pg.click('#readBtn')
+        pg.wait_for_timeout(1200)
+        scr_view = pg.evaluate("""() => {
+          const st = CL.ui.State;
+          const L = CL.schematic.chooseLayout(st.circuit, {});
+          const sc = CL.three.buildScene(st.circuit, L, st.reading);
+          const t = L.comps.find((p) => p.c.type === 'scr');
+          return {
+            title: st.title,
+            status: (document.querySelector('#status') || {}).textContent || '',
+            on: !!(st.reading && st.reading.scrOn && st.reading.scrOn.T1),
+            current: st.reading && st.reading.currents.T1 || 0,
+            gate: st.reading && st.reading.gateCurrents.T1 || 0,
+            schematic: !!document.querySelector('#schematic [data-type="scr"]'),
+            scrReading: (document.querySelector('[data-scr-reading="T1"]') || {}).textContent || '',
+            terminals: t ? Object.keys(t.termPts).sort() : [],
+            traces: sc.traces.length,
+            gateFlow: sc.flows.some((f) => f.part === 'T1:ig'),
+            kcl: sc.kclResidual
+          };
+        }""")
+        check('Find loads the SCR example for the exact "scr circuit" request',
+              scr_view['title'] == 'SCR gate-controlled switch and latch' and 'Matched' in scr_view['status'], scr_view)
+        check('SCR gate current triggers the main branch in the page',
+              scr_view['on'] and scr_view['gate'] > 0.005 and scr_view['current'] > 0.02, scr_view)
+        check('the readings panel reports SCR gate current and latch state',
+              'IG' in scr_view['scrReading'] and 'latched ON' in scr_view['scrReading'], scr_view['scrReading'])
+        check('browser schematic and 3D PCB include the SCR gate terminal',
+              scr_view['schematic'] and scr_view['terminals'] == ['anode', 'cathode', 'gate'] and
+              scr_view['traces'] > 0 and scr_view['gateFlow'], scr_view)
+        check('SCR board currents balance at the gate and cathode', scr_view['kcl'] < 1e-8, scr_view['kcl'])
+
         # restore the assignment-1 circuit for the remaining checks
         pg.evaluate("""(c) => {
           window.__circ = { title: 'Assignment 1', components: c, explanation: { working: ['x'], keyPoints: ['y'], equations: ['z'] } };
@@ -478,10 +514,10 @@ def main():
         check('the admin badge disappears on sign-out', guest2['badge'] is False)
         check('the header offers Sign in again', 'Sign in' in guest2['header'], guest2['header'])
         check('the admin panel is hidden for guests', guest2['adminHidden'])
-        # The library is 9 hand-written circuits (not 47 — that count was a
-        # guess and it made this check fail for the wrong reason).
+        # The library is 10 hand-written circuits (including the SCR latch
+        # example), not a larger generated count that was guessed earlier.
         check('a guest still has the whole library and a working solver',
-              guest2['lib'] == 9 and guest2['stillWorks'], guest2['lib'])
+              guest2['lib'] == 10 and guest2['stillWorks'], guest2['lib'])
         # The account block cleared storage, which also cleared the adopted
         # circuit the checks below rely on. Put the circuit back rather than
         # relying on luck: reload, then adopt it again.
