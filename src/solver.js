@@ -1,6 +1,6 @@
 /* ============================================================================
  * CircuitLens — SPICE-class MNA solver (compact)
- * Supports: R, C, L, V, I, D, LED, Zener, BJT(NPN/PNP), opamp, switch, gnd
+ * Supports: R, C, L, V, I, D, LED, Zener, SCR (gate-triggered, latching), BJT, opamp, switch, gnd
  * Analyses: .op, .tran, .ac, .dcSweep (nested)
  * Pure JS, no deps. Global: window.CL
  * ==========================================================================*/
@@ -137,6 +137,18 @@
     const INTERNAL = /:/;
 
     for (const c of src) {
+      if (c.type === 'scr') {
+        /* The internal gate-cathode junction is fed through a small gate
+           resistance. This keeps an ideal voltage source on G from forcing an
+           unbounded trigger current and gives the trigger threshold a physical
+           current to measure. */
+        const gatePin = pinOf(c, 'g') || (c.id + ':floating-gate');
+        const gateNode = c.id + ':gate-junction';
+        work.push(Object.assign({}, c, { _gatePin: gatePin, _gateNode: gateNode }));
+        work.push({ id: c.id + ':rg', type: 'resistor', from: gatePin, to: gateNode,
+          value: Math.max(num(c.rg, 10), 1e-3), _orig: c.id, _internal: true });
+        continue;
+      }
       if (c.type === 'pot') {
         const wn = c.wiperNode || (c.id + ':w');
         const w = Math.min(Math.max(num(c.wiper, 0.5), 0), 1);
@@ -166,6 +178,8 @@
     for (const c of work) {
       for (const k of ['from', 'to']) if (c[k]) nodeSet.add(c[k]);
       if (c.pins) for (const k in c.pins) nodeSet.add(c.pins[k]);
+      if (c._gatePin) nodeSet.add(c._gatePin);
+      if (c._gateNode) nodeSet.add(c._gateNode);
     }
     const nodes = [...nodeSet];
     const idx = {};
@@ -181,6 +195,7 @@
   }
 
   const PIN_ALIASES = {
+    a: ['a', 'anode'], k: ['k', 'cathode'], g: ['g', 'gate', 'gateNode'],
     c: ['c', 'collector', 'drain'], b: ['b', 'base', 'gate'], e: ['e', 'emitter', 'source'],
     'in+': ['in+', 'inp', 'plus', 'noninverting', 'non-inverting', 'v+'],
     'in-': ['in-', 'inn', 'minus', 'inverting', 'v-'],
@@ -265,6 +280,8 @@
     for (const c of comps) {
       if (c.type === 'diode' || c.type === 'led' || c.type === 'zener') {
         c._vj = V(c.from) - V(c.to);
+      } else if (c.type === 'scr') {
+        c._vgk = V(c._gateNode) - V(pinOf(c, 'k'));
       } else if (c.type === 'bjt') {
         const npn = (c.polarity || 'npn') === 'npn';
         const s2 = npn ? 1 : -1;
@@ -274,7 +291,7 @@
     }
   }
 
-  function newton(sys, t, h, prev, opts) {
+  function newtonPass(sys, t, h, prev, opts) {
     opts = opts || {};
     optsTrace = opts.trace || null;
     seedLimiters(sys.comps, prev);
@@ -291,7 +308,7 @@
     };
 
     const anyNonlinear = sys.comps.some((c) => c.type === 'diode' || c.type === 'led' ||
-      c.type === 'zener' || c.type === 'bjt');
+      c.type === 'zener' || c.type === 'bjt' || c.type === 'scr');
 
     // 1) straight Newton from the previous solution
     let r = newtonCore(sys, t, h, prev, GMIN, prev && prev.x, 1);
@@ -346,6 +363,78 @@
     return out;
   }
 
+  /* The main SCR path is a hysteretic device, so its conducting state is
+     resolved OUTSIDE Newton's inner iterations. First solve using the state
+     carried from the previous accepted timestep. An off SCR may trigger from
+     gate current (or forward breakover); an on SCR remains latched above IH
+     and turns off below IH. The IL check is used on the initial trigger. */
+  function newton(sys, t, h, prev, opts) {
+    const scrs = sys.comps.filter((c) => c.type === 'scr');
+    if (!scrs.length) return newtonPass(sys, t, h, prev, opts);
+
+    const wasLatched = (prev && prev.scrOn) || {};
+    for (const c of scrs) c._scrMode = wasLatched[c.id] ? 'on' : 'off';
+    let r = newtonPass(sys, t, h, prev, opts);
+    if (!r) return r;
+
+    const maxPasses = Math.max(3, scrs.length * 2 + 2);
+    const latch = {};
+    for (let pass = 0; pass < maxPasses; pass++) {
+      let changed = false;
+      for (const c of scrs) {
+        const anode = pinOf(c, 'a'), cathode = pinOf(c, 'k');
+        const vak = (r.nodeV[anode] || 0) - (r.nodeV[cathode] || 0);
+        const ia = r.branch[c.id] || 0;
+        const ig = (r.elem && r.elem[c.id + ':ig']) || 0;
+        const gateFired = ig >= Math.max(num(c.igt, 0.005), 0);
+        const breakover = vak >= Math.max(num(c.vbo, 400), 0);
+
+        if (c._scrMode !== 'on') {
+          latch[c.id] = false;
+          if (vak > 0 && (gateFired || breakover)) {
+            c._scrMode = 'on';
+            changed = true;
+          }
+          continue;
+        }
+
+        const threshold = wasLatched[c.id]
+          ? Math.max(num(c.ih, 0.01), 0)
+          : Math.max(num(c.il, 0.02), 0);
+        if (vak > 0 && ia >= threshold) {
+          latch[c.id] = true;
+        } else if (vak > 0 && (gateFired || breakover)) {
+          /* Gate drive can hold the device conducting while it is below IL,
+             but it is not marked latched; it must turn off when the gate pulse
+             is removed. */
+          latch[c.id] = false;
+        } else {
+          c._scrMode = 'off';
+          latch[c.id] = false;
+          changed = true;
+        }
+      }
+      if (!changed) {
+        r.scrOn = Object.assign({}, latch);
+        r.scrModes = Object.fromEntries(scrs.map((c) => [c.id, c._scrMode]));
+        return r;
+      }
+      r = newtonPass(sys, t, h, prev, opts);
+      if (!r) return r;
+    }
+
+    for (const c of scrs) {
+      const anode = pinOf(c, 'a'), cathode = pinOf(c, 'k');
+      const vak = (r.nodeV[anode] || 0) - (r.nodeV[cathode] || 0);
+      const ia = r.branch[c.id] || 0;
+      const threshold = wasLatched[c.id] ? Math.max(num(c.ih, 0.01), 0) : Math.max(num(c.il, 0.02), 0);
+      latch[c.id] = c._scrMode === 'on' && vak > 0 && ia >= threshold;
+    }
+    r.scrOn = Object.assign({}, latch);
+    r.scrModes = Object.fromEntries(scrs.map((c) => [c.id, c._scrMode]));
+    return r;
+  }
+
   function makeCompanion(sys, h, prev) {
     const capG = new Map();
     if (h > 0 && prev) {
@@ -386,6 +475,9 @@
         if (c.type === 'diode' || c.type === 'led' || c.type === 'zener') {
           const a = N(c.from), b = N(c.to);
           if (a > 0 && !(b > 0)) x[a] = c.type === 'led' ? 1.9 : 0.6;
+        } else if (c.type === 'scr') {
+          const gN = N(c._gateNode), kN = N(pinOf(c, 'k'));
+          if (gN > 0) x[gN] = (kN > 0 ? x[kN] : 0) + 0.6;
         } else if (c.type === 'bjt') {
           const bN = N(pinOf(c, 'b')), eN = N(pinOf(c, 'e')), cN = N(pinOf(c, 'c'));
           const sg = (c.polarity || 'npn') === 'npn' ? 1 : -1;
@@ -404,7 +496,7 @@
     let nonlinear = false;
     for (const c of comps) {
       const ty = c.type;
-      if (ty === 'diode' || ty === 'led' || ty === 'zener' || ty === 'bjt') { nonlinear = true; break; }
+      if (ty === 'diode' || ty === 'led' || ty === 'zener' || ty === 'bjt' || ty === 'scr') { nonlinear = true; break; }
     }
     for (let iter = 0; iter < maxIter; iter++) {
       _limited = false;
@@ -438,6 +530,8 @@
           stampI(B, N(c.from), N(c.to), srcValue(c, t === null ? 0 : t) * A);
         } else if (ty === 'diode' || ty === 'led' || ty === 'zener') {
           stampDiode(G, B, c, x, N);
+        } else if (ty === 'scr') {
+          stampScr(G, B, c, x, N);
         } else if (ty === 'bjt') {
           stampBjt(G, B, c, x, N);
         } else if (ty === 'opamp') {
@@ -539,6 +633,8 @@
           stampI(B, N(c.from), N(c.to), srcValue(c, t === null ? 0 : t) * A);
         } else if (ty === 'diode' || ty === 'led' || ty === 'zener') {
           stampDiode(G, B, c, x, N);
+        } else if (ty === 'scr') {
+          stampScr(G, B, c, x, N);
         } else if (ty === 'bjt') {
           stampBjt(G, B, c, x, N);
         } else if (ty === 'opamp') {
@@ -628,6 +724,40 @@
     // junction only (any series resistance is a separate resistor element)
     stampG(G, a, b, gd);
     stampI(B, a, b, id - gd * vd);
+  }
+
+  function scrGateCurrent(c, vgk) {
+    const Is = Math.max(num(c.gateIs, 1e-14), 1e-26);
+    const nVt = Math.max(num(c.gateN, 1.05), 0.2) * VT;
+    return Is * (safeExp(vgk / nVt) - 1) + 1e-10 * vgk;
+  }
+
+  function stampScr(G, B, c, x, N) {
+    const a = N(pinOf(c, 'a')), k = N(pinOf(c, 'k'));
+    const g = N(c._gateNode), kc = N(pinOf(c, 'k'));
+    const Is = Math.max(num(c.gateIs, 1e-14), 1e-26);
+    const nVt = Math.max(num(c.gateN, 1.05), 0.2) * VT;
+    const vcrit = vcritOf(Is, nVt);
+    const raw = (x[g] || 0) - (x[kc] || 0);
+    const vold = c._vgk === undefined ? 0 : c._vgk;
+    const vgk = pnjlim(raw, vold, nVt, vcrit);
+    if (!_noLimit) c._vgk = vgk;
+    const e = safeExp(vgk / nVt);
+    const ig = Is * (e - 1) + 1e-10 * vgk;
+    const gg = Is / nVt * e + 1e-10;
+    stampG(G, g, kc, gg);
+    stampI(B, g, kc, ig - gg * vgk);
+
+    if (c._scrMode === 'on') {
+      const ron = Math.max(num(c.ron, 0.05), 1e-4);
+      const von = Math.max(num(c.von, 1.0), 0);
+      const gm = 1 / ron;
+      stampG(G, a, k, gm);
+      stampI(B, a, k, -gm * von);
+    } else {
+      const roff = Math.max(num(c.roff, 1e9), 1);
+      stampG(G, a, k, 1 / roff);
+    }
   }
 
   function stampBjt(G, B, c, x, N) {
@@ -794,6 +924,15 @@
           const xx = (-vd - vbr) / KNEE;
           i -= (KNEE / Rz) * (xx > 30 ? xx : Math.log(1 + Math.exp(xx)));
         }
+      } else if (c.type === 'scr') {
+        const anode = pinOf(c, 'a'), cathode = pinOf(c, 'k');
+        const vak = (nodeV[anode] || 0) - (nodeV[cathode] || 0);
+        const ron = Math.max(num(c.ron, 0.05), 1e-4);
+        i = c._scrMode === 'on'
+          ? (vak - Math.max(num(c.von, 1.0), 0)) / ron
+          : vak / Math.max(num(c.roff, 1e9), 1);
+        const vgk = (nodeV[c._gateNode] || 0) - (nodeV[cathode] || 0);
+        elem[c.id + ':ig'] = scrGateCurrent(c, vgk);
       } else if (c.type === 'bjt') {
         const cN = pinOf(c, 'c'), bN = pinOf(c, 'b'), eN = pinOf(c, 'e');
         const npn = (c.polarity || 'npn') === 'npn';
@@ -816,9 +955,14 @@
       const i = m.rs ? (elem[m.rs] || 0) : (elem[m.j] || 0);
       branch[cid] = i; cur[cid] = i;
     }
+    const scrOn = {};
     for (const c of comps) {
       if (!c._internal && branch[c.id] === undefined) branch[c.id] = elem[c.id] || 0;
       if (c.type === 'bjt') cur[c.id + ':ib'] = elem[c.id + ':ib'];
+      if (c.type === 'scr') {
+        scrOn[c.id] = c._scrMode === 'on';
+        cur[c.id + ':ig'] = elem[c.id + ':ig'] || 0;
+      }
     }
 
     const capV = {}, indI = {};
@@ -827,7 +971,7 @@
       else if (c.type === 'inductor') indI[c.id] = elem[c.id] || 0;
     }
     return {
-      x, nodeV, branch, elem, cur, t, capV, indI,
+      x, nodeV, branch, elem, cur, t, capV, indI, scrOn,
       Vs: nodeV,
       V: (n) => nodeV[n] || 0,
       I: (c) => branch[c.id] || 0
@@ -839,13 +983,16 @@
     const sys = build(circuit);
     const r = newton(sys, null, 0, null, {});
     if (!r) return null;
-    const power = {};
+    const power = {}, gateCurrents = {};
     for (const c of (circuit.components || [])) {
       const i = r.branch[c.id] || 0;
-      const v = (r.V(c.from) || 0) - (r.V(c.to) || 0);
+      const from = c.type === 'scr' ? pinOf(c, 'a') : c.from;
+      const to = c.type === 'scr' ? pinOf(c, 'k') : c.to;
+      const v = (r.V(from) || 0) - (r.V(to) || 0);
       power[c.id] = Math.abs(v * i);
+      if (c.type === 'scr') gateCurrents[c.id] = (r.elem && r.elem[c.id + ':ig']) || 0;
     }
-    return { nodeV: r.nodeV, currents: r.branch, power, ok: true };
+    return { nodeV: r.nodeV, currents: r.branch, gateCurrents, scrOn: r.scrOn || {}, power, ok: true };
   }
 
   function tran(circuit, stop, step, onProgress) {
@@ -855,8 +1002,14 @@
     const t = [], traces = {};
     const names = sys.nodes.filter((x) => x !== 'gnd' && !/:/.test(x));
     for (const nm of names) traces[nm] = new Float64Array(n + 1);
-    const cur = {};
-    for (const c of sys.comps) cur[c.id] = new Float64Array(n + 1);
+    const cur = {}, scrOn = {};
+    for (const c of sys.comps) {
+      cur[c.id] = new Float64Array(n + 1);
+      if (c.type === 'scr') {
+        cur[c.id + ':ig'] = new Float64Array(n + 1);
+        scrOn[c.id] = new Uint8Array(n + 1);
+      }
+    }
 
     // initial DC operating point (used for node voltages only)
     let prev = newton(sys, 0, 0, null, {});
@@ -869,7 +1022,13 @@
     }
     t.push(0);
     for (const nm of names) traces[nm][0] = num(prev.nodeV[nm], 0);
-    for (const c of sys.comps) cur[c.id][0] = prev.branch[c.id] || 0;
+    for (const c of sys.comps) {
+      cur[c.id][0] = prev.branch[c.id] || 0;
+      if (c.type === 'scr') {
+        cur[c.id + ':ig'][0] = (prev.elem && prev.elem[c.id + ':ig']) || 0;
+        scrOn[c.id][0] = prev.scrOn && prev.scrOn[c.id] ? 1 : 0;
+      }
+    }
 
     let rejected = 0;
     for (let i = 1; i <= n; i++) {
@@ -892,7 +1051,13 @@
       prev = s;
       t.push(tt);
       for (const nm of names) traces[nm][i] = s.nodeV[nm] || 0;
-      for (const c of sys.comps) cur[c.id][i] = s.branch[c.id] || 0;
+      for (const c of sys.comps) {
+        cur[c.id][i] = s.branch[c.id] || 0;
+        if (c.type === 'scr') {
+          cur[c.id + ':ig'][i] = (s.elem && s.elem[c.id + ':ig']) || 0;
+          scrOn[c.id][i] = s.scrOn && s.scrOn[c.id] ? 1 : 0;
+        }
+      }
       if (onProgress && i % 500 === 0) onProgress(i / n);
     }
     // Collapse expanded ids back to the ones the user supplied. A device split
@@ -901,7 +1066,7 @@
     const curOrig = {};
     for (const cid in cur) {
       const parts = cid.split(':');
-      if (parts.length === 1) { curOrig[cid] = cur[cid]; continue; }
+      if (parts.length === 1 || parts[1] === 'ig') { curOrig[cid] = cur[cid]; continue; }
       const base = parts[0], role = parts[1];
       const priority = { d: 3, j: 3, rs: 1, a: 2, b: 2 }[role] || 0;
       if (!curOrig[base] || priority > (curOrig['__prio_' + base] || 0)) {
@@ -910,7 +1075,7 @@
       }
     }
     for (const k in curOrig) if (k.startsWith('__prio_')) delete curOrig[k];
-    const out = { ok: true, t: Float64Array.from(t), traces, cur, curOrig, nodes: names };
+    const out = { ok: true, t: Float64Array.from(t), traces, cur, curOrig, scrOn, nodes: names };
     if (rejected) out.warnings = [`${rejected} time step(s) did not converge`];
     return out;
   }
@@ -945,14 +1110,15 @@
       for (const c of sys.comps) {
         const ty = c.type;
         const a = N(c.from), b = N(c.to);
-        const addAdm = (y) => {
-          if (a > 0) A[a][a][0] += y[0], A[a][a][1] += y[1];
-          if (b > 0) A[b][b][0] += y[0], A[b][b][1] += y[1];
-          if (a > 0 && b > 0) {
-            A[a][b][0] -= y[0]; A[a][b][1] -= y[1];
-            A[b][a][0] -= y[0]; A[b][a][1] -= y[1];
+        const addAdmNodes = (na, nb, y) => {
+          if (na > 0) A[na][na][0] += y[0], A[na][na][1] += y[1];
+          if (nb > 0) A[nb][nb][0] += y[0], A[nb][nb][1] += y[1];
+          if (na > 0 && nb > 0) {
+            A[na][nb][0] -= y[0]; A[na][nb][1] -= y[1];
+            A[nb][na][0] -= y[0]; A[nb][na][1] -= y[1];
           }
         };
+        const addAdm = (y) => addAdmNodes(a, b, y);
         if (ty === 'resistor' || ty === 'bulb' || ty === 'pot') {
           const g = 1 / Math.max(num(c.value, 1000), 1e-6);
           addAdm([g, 0]);
@@ -987,6 +1153,17 @@
           }
           const Rs = Math.max(num(c.rs, 0.5), 1e-3);
           addAdm([g / (1 + g * Rs), 0]);
+        } else if (ty === 'scr') {
+          const anode = N(pinOf(c, 'a')), cathode = N(pinOf(c, 'k'));
+          const mainG = opRes.scrOn && opRes.scrOn[c.id]
+            ? 1 / Math.max(num(c.ron, 0.05), 1e-4)
+            : 1 / Math.max(num(c.roff, 1e9), 1);
+          addAdmNodes(anode, cathode, [mainG, 0]);
+          const gateNode = N(c._gateNode);
+          const vgk = (opRes.nodeV[c._gateNode] || 0) - (opRes.nodeV[pinOf(c, 'k')] || 0);
+          const nVt = Math.max(num(c.gateN, 1.05), 0.2) * VT;
+          const gateG = Math.max(num(c.gateIs, 1e-14), 1e-26) / nVt * safeExp(vgk / nVt) + 1e-10;
+          addAdmNodes(gateNode, cathode, [gateG, 0]);
         } else if (ty === 'bjt') {
           const cN = pinOf(c, 'c'), bN = pinOf(c, 'b'), eN = pinOf(c, 'e');
           const npn = (c.polarity || 'npn') === 'npn';
