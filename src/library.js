@@ -329,6 +329,43 @@
         analogy: 'Two steps on a staircase: the height of each step depends on how tall that step is compared with the staircase.',
         examTip: 'Check whether the question mentions a load — if it does, you must combine the load with R2 first.'
       }
+    },
+    {
+      id: 'scr-latch',
+      title: 'SCR gate-controlled switch and latch',
+      topic: 'Thyristors and controlled switching',
+      tags: ['scr circuit', 'scr', 'thyristor', 'gate trigger', 'latching current', 'holding current', 'controlled rectifier'],
+      circuit: { components: [
+        { id: 'V1', type: 'vsource', from: 'vcc', to: 'gnd', value: 12 },
+        { id: 'RL', type: 'resistor', from: 'vcc', to: 'anode', value: 330 },
+        { id: 'T1', type: 'scr', pins: { anode: 'anode', cathode: 'gnd', gate: 'gate' },
+          igt: 0.005, il: 0.02, ih: 0.01, von: 1, ron: 0.05, rg: 10, vbo: 400 },
+        { id: 'RG', type: 'resistor', from: 'trigger', to: 'gate', value: 470 },
+        { id: 'VG', type: 'vsource', from: 'trigger', to: 'gnd', value: 0,
+          wave: 'pulse', amp: 5, offset: 0, freq: 2, duty: 0.05 }
+      ]},
+      explanation: {
+        working: [
+          'V1 forward-biases the SCR anode-to-cathode path, but the SCR blocks current until its gate receives enough positive current.',
+          'VG sends a short 5 V trigger pulse through RG into the gate; when gate current passes IGT, T1 switches on.',
+          'Current then flows from V1 through RL and T1. The load current is above the latching current IL, so T1 remains on after the short gate pulse ends.',
+          'The SCR turns off only when its anode current falls below the holding current IH, for example when the supply is interrupted or the load current is reduced.'
+        ],
+        keyPoints: [
+          'The gate triggers the SCR; it does not continuously control the load current.',
+          'IGT is the minimum gate current for triggering, IL is the current needed to latch, and IH is the current needed to stay on.',
+          'The gate and cathode form a diode-like junction; RG limits the gate current.',
+          'This model uses an approximately 1 V on-state drop and 0.05 Ω on resistance.'
+        ],
+        equations: [
+          'IG ≈ (VG − VGK) / RG',
+          'Trigger when IG ≥ IGT and VAK > 0',
+          'Latch when IA ≥ IL; remain on while IA ≥ IH',
+          'IA,on ≈ (V1 − VON) / (RL + RON)'
+        ],
+        analogy: 'A SCR is like a push-button latch: a brief tap on the gate switches the main path on, and it stays on until the load current falls too low.',
+        examTip: 'Do not confuse the gate trigger current with the load current. Once latched, removing gate drive does not turn the SCR off.'
+      }
     }
   ];
 
