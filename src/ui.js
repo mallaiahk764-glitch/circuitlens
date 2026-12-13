@@ -629,6 +629,7 @@
       html += `<div class="rd small"><span class="rd-n">P(${esc(id)})</span>
         <span class="rd-v">${fmtW(p)}</span></div>`;
     }
+    html += scrReadingMarkup(live.op);
     $('#readings').innerHTML = html;
     wireAskChips($('#readings'));
     paintEnergised();
@@ -678,14 +679,56 @@
       for (let i = from; i < n; i++) { const v = Math.abs(a[i]); if (v > mx) mx = v; }
       currents[id.replace(/:rs$/, '')] = mx;
     }
-    const power = {};
+    /* Peak magnitudes are useful in the table, but directions and KCL must
+       come from one simultaneous transient sample. Pick the last-quarter
+       sample with the greatest total branch activity and retain its signed
+       currents separately for the flow animation. */
+    let sampleIndex = from, bestActivity = -1;
+    const branchAt = (c) => (tr.curOrig && tr.curOrig[c.id]) || (tr.cur && tr.cur[c.id]);
+    for (let i = from; i < n; i++) {
+      let activity = 0;
+      for (const c of comps) {
+        const a = branchAt(c);
+        if (a) activity += Math.abs(a[i] || 0);
+        if (c.type === 'scr') {
+          const ig = tr.cur && tr.cur[c.id + ':ig'];
+          if (ig) activity += Math.abs(ig[i] || 0);
+        }
+      }
+      if (activity > bestActivity) { bestActivity = activity; sampleIndex = i; }
+    }
+    const directionCurrents = {}, directionGateCurrents = {};
     for (const c of comps) {
-      if (!c.from || !c.to) continue;
+      const a = branchAt(c);
+      if (a) directionCurrents[c.id] = a[sampleIndex] || 0;
+      if (c.type === 'scr') {
+        const ig = tr.cur && tr.cur[c.id + ':ig'];
+        if (ig) directionGateCurrents[c.id] = ig[sampleIndex] || 0;
+      }
+    }
+    const power = {}, gateCurrents = {}, scrOn = {};
+    for (const c of comps) {
+      if (c.type === 'scr') {
+        const ig = tr.cur && tr.cur[c.id + ':ig'];
+        let peakGate = 0;
+        if (ig) for (let i = from; i < n; i++) peakGate = Math.max(peakGate, Math.abs(ig[i]));
+        gateCurrents[c.id] = peakGate;
+        const states = tr.scrOn && tr.scrOn[c.id];
+        scrOn[c.id] = !!(states && states[sampleIndex]);
+      }
+      const fromNode = c.type === 'scr' ? ((c.pins || {}).anode || (c.pins || {}).a || c.anode || c.a) : c.from;
+      const toNode = c.type === 'scr' ? ((c.pins || {}).cathode || (c.pins || {}).k || c.cathode || c.k) : c.to;
+      if (!fromNode || !toNode) continue;
       const i = currents[c.id];
       const v = tr.traces && (c.type === 'resistor')
-        ? Math.abs((tr.traces[c.from] ? tr.traces[c.from][n - 1] : 0) - (tr.traces[c.to] ? tr.traces[c.to][n - 1] : 0))
+        ? Math.abs((tr.traces[fromNode] ? tr.traces[fromNode][n - 1] : 0) - (tr.traces[toNode] ? tr.traces[toNode][n - 1] : 0))
         : 0;
-      if (i !== undefined) power[c.id] = c.type === 'resistor' ? i * i * Math.abs(c.value || 0) : Math.abs(i * (op.nodeV[c.from] || 0));
+      if (i !== undefined) {
+        const volts = c.type === 'scr'
+          ? (op.nodeV[fromNode] || 0) - (op.nodeV[toNode] || 0)
+          : (op.nodeV[fromNode] || 0);
+        power[c.id] = c.type === 'resistor' ? i * i * Math.abs(c.value || 0) : Math.abs(i * volts);
+      }
     }
     powers.sort((x, y) => y[1] - x[1]);
     /* nodeV must come from the SAME transient sample as `currents`. Copying
@@ -705,7 +748,15 @@
     const steadyOp = {
       ok: true,
       nodeV: Object.assign({}, op.nodeV, peakV),
+      /* Keep peak magnitudes for the readings/table. The board and flow story
+         use the separately retained signed values from one simultaneous sample
+         so KCL and arrow directions remain physically consistent. */
       currents: Object.assign({}, op.currents, currents),
+      gateCurrents: Object.assign({}, op.gateCurrents || {}, gateCurrents),
+      directionCurrents,
+      directionGateCurrents,
+      sampleIndex,
+      scrOn: Object.assign({}, op.scrOn || {}, scrOn),
       power: Object.assign({}, op.power, power),
       steady: true,
       peak: true
@@ -732,9 +783,26 @@
         <span class="rd-v">${fmtW(p)}</span>
         ${askChip('Why does ' + id + ' dissipate ' + fmtW(p) + '?')}</div>`;
     }
+    html += scrReadingMarkup(op);
     $('#readings').innerHTML = html;
     wireAskChips($('#readings'));
     paintEnergised();
+  }
+
+  function scrReadingMarkup(op) {
+    let html = '';
+    for (const c of (State.circuit && State.circuit.components) || []) {
+      if (c.type !== 'scr') continue;
+      const gate = (op.gateCurrents && op.gateCurrents[c.id]) || 0;
+      const on = !!(op.scrOn && op.scrOn[c.id]);
+      const label = op.peak ? '|IG| peak' : 'IG';
+      html += `<div class="rd small scr-reading" data-scr-reading="${esc(c.id)}">
+        <span class="rd-n">${label}(${esc(c.id)})</span>
+        <span class="rd-v">${fmtI(gate)}</span>
+        <span class="rd-n">${on ? 'latched ON' : 'blocking'}</span>
+        ${askChip(`${c.id} gate current is ${fmtI(gate)}; it is ${on ? 'latched on' : 'blocking'}. Why?`)}</div>`;
+    }
+    return html;
   }
 
   function drawCharts() {
@@ -873,7 +941,7 @@
   function kindName(t) {
     return ({
       resistor: 'Resistor', capacitor: 'Capacitor', inductor: 'Inductor',
-      diode: 'Diode', led: 'LED', zener: 'Zener diode', bjt: 'Transistor',
+      diode: 'Diode', led: 'LED', zener: 'Zener diode', scr: 'SCR / thyristor', bjt: 'Transistor',
       opamp: 'Op-amp', vsource: 'Voltage source', isource: 'Current source',
       switch: 'Switch', bulb: 'Lamp', pot: 'Potentiometer'
     })[t] || t;
@@ -898,7 +966,7 @@
           : 'currents solved from your values · arrow side is −, tip is +';
         info.className = 'fl-info' + (bad ? ' fl-warn' : '');
         if (!bad && CL.flow && CL.flow.story && window.__clShowStory !== false) {
-          const cur = (State.reading && State.reading.currents) || {};
+          const cur = (State.reading && (State.reading.directionCurrents || State.reading.currents)) || {};
           const rows = CL.flow.story(State.circuit, cur, sceneCache.ground || 'gnd');
           if (rows.length) info.textContent = rows.join(' ');
         }
