@@ -49,6 +49,14 @@
         from = pn.out || c.out || 'nout';
         to = pn['in-'] || pn.minus || 'nminus';
         pins.push({ c, role: 'in+', node: pn['in+'] || pn.plus || 'nplus' });
+      } else if (c.type === 'scr') {
+        const pn = c.pins || {};
+        pins.push(
+          { c, role: 'anode', node: pn.anode || pn.a || c.anode || c.a },
+          { c, role: 'cathode', node: pn.cathode || pn.k || c.cathode || c.k },
+          { c, role: 'gate', node: pn.gate || pn.g || c.gate || c.g }
+        );
+        continue;
       } else {
         from = c.from; to = c.to;
       }
@@ -66,7 +74,7 @@
     /* two-terminal parts are edges between their two real nodes */
     const edges = [];
     for (const c of comps) {
-      if (c.type === 'bjt' || c.type === 'opamp') continue;
+      if (c.type === 'bjt' || c.type === 'opamp' || c.type === 'scr') continue;
       const a = uf.find(c.from), b = uf.find(c.to);
       if (!a || !b || a === b) continue;
       edges.push({ c, a, b });
@@ -224,13 +232,17 @@
    */
   const TERMINALS = {
     bjt: ['c', 'b', 'e'],
-    opamp: ['in+', 'in-', 'out']
+    opamp: ['in+', 'in-', 'out'],
+    scr: ['anode', 'cathode', 'gate']
   };
 
   const PIN_ALIASES_LOCAL = {
     c: ['c', 'collector', 'drain'],
     b: ['b', 'base', 'gate'],
     e: ['e', 'emitter', 'source'],
+    anode: ['anode', 'a'],
+    cathode: ['cathode', 'k'],
+    gate: ['gate', 'g'],
     'in+': ['in+', 'inp', 'plus', 'noninverting', 'non-inverting', 'v+'],
     'in-': ['in-', 'inn', 'minus', 'inverting', 'v-'],
     out: ['out', 'output', 'o']
@@ -522,27 +534,39 @@
         };
       }
 
-      /* three terminals stack along y; four or more spread along x */
-      const vertical = terms.length === 3;
+      /* Three-pin transistors stack along y. An SCR keeps its main anode /
+         cathode terminals on a horizontal axis and places the gate off to the
+         cathode side, matching the conventional diode-plus-gate symbol. */
+      const vertical = c.type === 'scr' ? false : terms.length === 3;
       const span = 54;
       const half2 = span / 2;
       const ux = vertical ? 0 : 1, uy = vertical ? 1 : 0;
-      const a = { x: spot.x - ux * half2, y: spot.y - uy * half2 };
-      const b = { x: spot.x + ux * half2, y: spot.y + uy * half2 };
+      let a = { x: spot.x - ux * half2, y: spot.y - uy * half2 };
+      let b = { x: spot.x + ux * half2, y: spot.y + uy * half2 };
 
-      /* every terminal gets its own point along the body */
+      /* every terminal gets a body pad at its named role */
       const termPts = {};
-      terms.forEach((t, i) => {
-        const f = terms.length === 1 ? 0.5 : i / (terms.length - 1);
-        f === 0 || f === 1
-          ? (termPts[t.role] = f === 0 ? a : b)
-          : (termPts[t.role] = vertical
-              ? { x: a.x, y: a.y + (b.y - a.y) * f }
-              : { x: a.x + (b.x - a.x) * f, y: a.y });
-      });
+      if (c.type === 'scr') {
+        a = { x: spot.x - 28, y: spot.y };
+        b = { x: spot.x + 28, y: spot.y };
+        termPts.anode = a;
+        termPts.cathode = b;
+        termPts.gate = { x: spot.x + 22, y: spot.y + 20 };
+      } else {
+        terms.forEach((t, i) => {
+          const f = terms.length === 1 ? 0.5 : i / (terms.length - 1);
+          f === 0 || f === 1
+            ? (termPts[t.role] = f === 0 ? a : b)
+            : (termPts[t.role] = vertical
+                ? { x: a.x, y: a.y + (b.y - a.y) * f }
+                : { x: a.x + (b.x - a.x) * f, y: a.y });
+        });
+      }
 
-      const firstNet = net.uf.find(terms[0].net);
-      const lastNet = net.uf.find(terms[terms.length - 1].net);
+      const roleA = c.type === 'scr' ? terms.find((t) => t.role === 'anode') : terms[0];
+      const roleB = c.type === 'scr' ? terms.find((t) => t.role === 'cathode') : terms[terms.length - 1];
+      const firstNet = net.uf.find(roleA.net);
+      const lastNet = net.uf.find(roleB.net);
       const termNet = {};
       for (const t of terms) termNet[t.role] = net.uf.find(t.net);
       const rec = {
@@ -607,7 +631,7 @@
     /* recompute the canvas so nothing hangs off the edge */
     let maxX = 0, maxY = 0;
     for (const p of placed) {
-      for (const q of [p.a, p.b, p.leadA, p.leadB]) { maxX = Math.max(maxX, q.x); maxY = Math.max(maxY, q.y); }
+      for (const q of [p.a, p.b, p.leadA, p.leadB, ...Object.values(p.termPts || {})]) { maxX = Math.max(maxX, q.x); maxY = Math.max(maxY, q.y); }
     }
     const W = Math.max(width, maxX + CFG.padX);
     const Hh = Math.max(height, maxY + CFG.padY);
@@ -619,7 +643,7 @@
        different coordinate frames, so half the parts fell off the board. */
     let ex0 = Infinity, ey0 = Infinity, ex1 = -Infinity, ey1 = -Infinity;
     for (const p of placed) {
-      for (const q of [p.a, p.b, p.leadA, p.leadB]) {
+      for (const q of [p.a, p.b, p.leadA, p.leadB, ...Object.values(p.termPts || {})]) {
         if (!q) continue;
         ex0 = Math.min(ex0, q.x); ey0 = Math.min(ey0, q.y);
         ex1 = Math.max(ex1, q.x); ey1 = Math.max(ey1, q.y);
