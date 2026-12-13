@@ -283,9 +283,13 @@
       if (p.missing) continue;
       const c = p.c;
       const A = toBoard(p.a), B = toBoard(p.b);
-      const cur = readings && readings.currents ? Math.abs(readings.currents[c.id] || 0) : 0;
+      const reportedCurrent = readings && readings.currents ? (readings.currents[c.id] || 0) : 0;
+      const hasDirectionSample = readings && readings.directionCurrents &&
+        Object.prototype.hasOwnProperty.call(readings.directionCurrents, c.id);
+      const signedCurrent = hasDirectionSample ? readings.directionCurrents[c.id] : reportedCurrent;
+      const cur = Math.abs(reportedCurrent);
       const LEN = 26;   // body length along the wire
-      const dir = readings && readings.currents && readings.currents[c.id] < 0 ? -1 : 1;
+      const dir = signedCurrent < 0 ? -1 : 1;
       const mid = [(A[0] + B[0]) / 2, -H / 2 - 15, (A[2] + B[2]) / 2];
       const vertical = Math.abs(B[2] - A[2]) > Math.abs(B[0] - A[0]);
       const axis = vertical ? 'z' : 'x';
@@ -353,6 +357,14 @@
           faces.push(...box(bx, bodyY + 2, bz, 13, 1.4, 4, '#2a2f36'));
           break;
         }
+        case 'scr': {
+          /* Three-lead SCR package: two main terminals on the horizontal axis,
+             plus a separately placed gate leg at its named pad. */
+          faces.push(...box(bx, bodyY + 5, bz, 21, 9, 15, '#29333f'));
+          faces.push(...box(bx, bodyY + 10, bz, 17, 1.8, 12, '#536274'));
+          if (p.termPts && p.termPts.gate) faces.push(...leg(toBoard(p.termPts.gate)));
+          break;
+        }
         case 'opamp': {
           faces.push(...box(bx, bodyY + 4, bz, 20, 6, 11, '#1b1e24'));
           break;
@@ -380,7 +392,7 @@
            board with nothing attached to it. Give multi-terminal parts their
            terminals instead, and give them no pads from this pass at all: the
            copper layer already puts a pad on every terminal it draws. */
-        const isMulti = (c.type === 'bjt' || c.type === 'opamp');
+        const isMulti = (c.type === 'bjt' || c.type === 'opamp' || c.type === 'scr');
         const nodeA = (!isMulti && layout && layout.net && layout.net.uf && c.from != null)
           ? layout.net.uf.find(c.from) : null;
         const nodeB = (!isMulti && layout && layout.net && layout.net.uf && c.to != null)
@@ -400,16 +412,41 @@
         if (nodeA && !nodeAt[nodeA]) nodeAt[nodeA] = A;
         if (nodeB && !nodeAt[nodeB]) nodeAt[nodeB] = B;
       }
-      // animate current through this device
-      if (cur > 1e-9) {
-        const signed = (readings && readings.currents && readings.currents[c.id]) || 0;
+      // Animate the signed current at the same transient sample used for KCL.
+      // `currents` may be a peak magnitude for the student-facing table.
+      if (Math.abs(signedCurrent) > 1e-9) {
+        const signed = signedCurrent;
+        const pins = c.pins || {};
+        const from = c.type === 'scr' ? (pins.anode || pins.a || c.anode || c.a) : c.from;
+        const to = c.type === 'scr' ? (pins.cathode || pins.k || c.cathode || c.k) : c.to;
         anim.push({
-          A, B, mid, axis, cur, dir, id: c.id, na: c.from, nb: c.to,
+          A, B, mid, axis, cur, dir, id: c.id, na: from, nb: to,
           signed: signed,
-          /* current flows from the `from` pin to the `to` pin when positive */
-          pA: signed >= 0 ? c.from : c.to,
-          pB: signed >= 0 ? c.to : c.from
+          /* current through an SCR is positive from anode to cathode. */
+          pA: signed >= 0 ? from : to,
+          pB: signed >= 0 ? to : from
         });
+        if (c.type === 'scr' && p.termPts) {
+          const hasGateDirection = readings && readings.directionGateCurrents &&
+            Object.prototype.hasOwnProperty.call(readings.directionGateCurrents, c.id);
+          const gateCurrent = hasGateDirection
+            ? readings.directionGateCurrents[c.id]
+            : ((readings && readings.gateCurrents && readings.gateCurrents[c.id]) || 0);
+          const gateA = toBoard(p.termPts.gate), gateB = toBoard(p.termPts.cathode);
+          if (Math.abs(gateCurrent) > 1e-9) {
+            const gateMid = [(gateA[0] + gateB[0]) / 2, -H / 2 - 15, (gateA[2] + gateB[2]) / 2];
+            const gateAxis = Math.abs(gateB[2] - gateA[2]) > Math.abs(gateB[0] - gateA[0]) ? 'z' : 'x';
+            const gateNode = pins.gate || pins.g || c.gate || c.g;
+            const cathodeNode = pins.cathode || pins.k || c.cathode || c.k;
+            anim.push({
+              A: gateA, B: gateB, mid: gateMid, axis: gateAxis,
+              cur: Math.abs(gateCurrent), dir: gateCurrent < 0 ? -1 : 1,
+              id: c.id + ':ig', na: gateNode, nb: cathodeNode, signed: gateCurrent,
+              pA: gateCurrent >= 0 ? gateNode : cathodeNode,
+              pB: gateCurrent >= 0 ? cathodeNode : gateNode
+            });
+          }
+        }
       }
     }
     /* ---- layer 2: real copper ------------------------------------------- *
@@ -654,6 +691,7 @@
             /* termNet already holds the contracted net name from the layout */
             const netName = (p.termNet && p.termNet[role]) || role;
             const q = toBoard(p.termPts[role]);
+            if (!nodeAt[netName]) nodeAt[netName] = q;
             (netPins[netName] = netPins[netName] || []).push(q);
           }
           continue;
@@ -989,6 +1027,9 @@
     for (const p of layout.comps) {
       if (p.missing) continue;
       pinOf[p.c.id] = [toBoard(p.a), toBoard(p.b)];
+      if (p.c.type === 'scr' && p.termPts) {
+        pinOf[p.c.id + ':ig'] = [toBoard(p.termPts.gate), toBoard(p.termPts.cathode)];
+      }
     }
 
     const hops = [];
