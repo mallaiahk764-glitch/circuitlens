@@ -39,6 +39,7 @@
     '  led        {from,to,color}',
     '  zener      {from,to,vbr}                        vbr = breakdown volts',
     '  bjt        {pins:{c,b,e}, polarity:"npn"|"pnp", beta}',
+    '  scr        {pins:{anode,cathode,gate}, igt, il, ih, von, ron, rg}   SCR / thyristor',
     '  opamp      {pins:{"in+","in-","out"}, vcc, vee, gain}',
     '  vsource    {from,to,value,wave:"dc"|"sine"|"square",amp,freq}',
     '  isource    {from,to,value}',
@@ -52,7 +53,8 @@
     '- Give magnitudes as a number plus a unit field when the page prints one, e.g. {"value": 10, "unit": "mA"}. Never drop the unit from a current.',
     '- Read the values printed on the diagram where visible. Convert suffixes to plain numbers: 4k7 -> 4700, 10uF -> 0.00001, 0.5mH -> 0.0005, 2.2meg -> 2200000.',
     '- If a value is unreadable, choose the standard value that makes the circuit work as drawn.',
-    '- Every component must connect to two valid nodes. Never invent a component that is not in the image.',
+    '- Every two-terminal component must connect to two valid nodes. A thyristor/SCR is three-terminal: use type "scr" with pins {"anode":"...","cathode":"...","gate":"..."}; preserve all three nets.',
+    '- Never invent a component that is not in the image.',
     '- Always include a vsource (or isource) that powers the circuit.',
     '- A battery, a cell, or a plain voltage like "5 V" / "12V" is wave:"dc". Use wave:"sine" ONLY when the symbol is an AC source: a circle with a sine wave inside, or a "~" / "VAC" / "50 Hz" marking. Never invent an AC waveform for a DC supply.',
     '- If the image is not a circuit diagram at all, return {"error":"not a circuit"}.'
@@ -66,6 +68,7 @@
     '',
     'Use conventional textbook values that make the circuit work.',
     'Always include a vsource powering it. Use "gnd" for the negative rail.',
+    'For a thyristor or silicon-controlled rectifier, use type "scr" with pins {"anode":"...","cathode":"...","gate":"..."}; do not replace it with a diode. Optional trigger/latching/holding currents are igt, il, ih in amperes.',
     'If the description is not a circuit, return {"error":"not a circuit"}.'
   ].join('\n');
 
@@ -349,22 +352,29 @@
     i: 'isource', current_source: 'isource', is: 'isource',
     d: 'diode', transistor: 'bjt', npn: 'bjt', pnp: 'bjt', q: 'bjt', bipolar: 'bjt',
     op_amp: 'opamp', 'op-amp': 'opamp', opamp_ic: 'opamp', aop: 'opamp', amp: 'opamp',
+    scr: 'scr', thyristor: 'scr', scr_thyristor: 'scr', thyristor_device: 'scr',
+    thyristor_rectifier: 'scr', silicon_controlled_rectifier: 'scr', controlled_rectifier: 'scr',
     sw: 'switch', lamp: 'bulb', light: 'bulb', led_diode: 'led', zener_diode: 'zener',
     potentiometer: 'pot', vr: 'pot', rheostat: 'pot'
   };
-  var ALLOWED = ['resistor', 'capacitor', 'inductor', 'diode', 'led', 'zener',
+  var ALLOWED = ['resistor', 'capacitor', 'inductor', 'diode', 'led', 'zener', 'scr',
     'bjt', 'opamp', 'vsource', 'isource', 'switch', 'bulb', 'pot'];
 
   function sanitise(spec) {
     if (!spec || typeof spec !== 'object') return { error: 'empty response' };
     if (spec.error) return { error: String(spec.error) };
-    var comps = [], seen = {}, n = 0;
+    var comps = [], seen = {}, n = 0, unsupported = [], invalid = [];
 
     (spec.components || []).forEach(function (raw) {
       if (!raw || typeof raw !== 'object') return;
-      var type = String(raw.type || '').toLowerCase().trim();
+      var rawType = String(raw.type || '').trim();
+      var type = rawType.toLowerCase().replace(/[\s-]+/g, '_');
       if (ALIAS[type]) type = ALIAS[type];
-      if (ALLOWED.indexOf(type) < 0) return;
+      if (ALLOWED.indexOf(type) < 0) {
+        var label = rawType || '(missing type)';
+        if (unsupported.indexOf(label) < 0) unsupported.push(label);
+        return;
+      }
 
       var id = String(raw.id || '').replace(/[^A-Za-z0-9_]/g, '').slice(0, 12);
       if (!id) id = type.slice(0, 2).toUpperCase() + (++n);
@@ -374,10 +384,28 @@
 
       var c = { id: id, type: type };
 
-      if (type === 'bjt' || type === 'opamp') {
+      if (type === 'bjt' || type === 'opamp' || type === 'scr') {
         var pins = {}, src = raw.pins || {};
-        for (var key in src) { if (src[key] != null) pins[key] = String(src[key]).trim(); }
-        if (type === 'bjt') {
+        for (var key in src) { if (src[key] != null) pins[String(key).toLowerCase()] = String(src[key]).trim(); }
+        if (type === 'scr') {
+          var anode = pins.anode || pins.a || pins.anodenode || String(raw.anode || raw.anodeNode || raw.a || raw.from || '').trim();
+          var cathode = pins.cathode || pins.k || pins.cathodenode || String(raw.cathode || raw.cathodeNode || raw.k || raw.to || '').trim();
+          var gate = pins.gate || pins.g || pins.gatenode || String(raw.gate || raw.gateNode || raw.g || '').trim();
+          if (!anode || !cathode || !gate) {
+            invalid.push('SCR ' + id + ' needs anode, cathode, and gate node names.');
+            return;
+          }
+          c.pins = { anode: anode, cathode: cathode, gate: gate };
+          c.igt = scalar(raw.igt !== undefined ? raw.igt : (raw.gateTriggerCurrent !== undefined ? raw.gateTriggerCurrent : raw.triggerCurrent), 0.005, 'current');
+          c.il = scalar(raw.il !== undefined ? raw.il : raw.latchingCurrent, 0.02, 'current');
+          c.ih = scalar(raw.ih !== undefined ? raw.ih : raw.holdingCurrent, 0.01, 'current');
+          c.von = scalar(raw.von !== undefined ? raw.von : raw.onStateVoltage, 1.0, 'voltage');
+          c.ron = scalar(raw.ron !== undefined ? raw.ron : raw.onStateResistance, 0.05, 'resistance');
+          c.rg = scalar(raw.rg !== undefined ? raw.rg : raw.gateResistance, 10, 'resistance');
+          c.vbo = scalar(raw.vbo !== undefined ? raw.vbo : raw.breakoverVoltage, 400, 'voltage');
+          c.gateN = num(raw.gateN !== undefined ? raw.gateN : raw.gn, 1.05);
+          c.gateIs = num(raw.gateIs, 1e-14);
+        } else if (type === 'bjt') {
           c.pins = {
             c: pins.c || pins.collector || raw.c || raw.collector || 'nc',
             b: pins.b || pins.base || raw.b || raw.base || 'nb',
@@ -464,7 +492,12 @@
       comps.push(c);
     });
 
-    if (!comps.length) return { error: 'no usable components found' };
+    if (unsupported.length) {
+      return { error: 'Unsupported AI component type(s): ' + unsupported.join(', ') +
+        '. The circuit was not partially loaded. Re-run with supported component names; an SCR/thyristor is supported as type "scr" with pins {anode, cathode, gate}.' };
+    }
+    if (invalid.length) return { error: invalid.join(' ') };
+    if (!comps.length) return { error: 'The model returned no usable circuit components. Check that it returned a supported component type and valid terminal connections.' };
 
     return {
       title: String(spec.title || 'Recognised circuit').slice(0, 90),
