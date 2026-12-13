@@ -34,7 +34,7 @@ ALL = [
 ] + ['src/app.css'] + [
     'tests/' + n for n in ('nodal_audit.test.js', 'assignment1.test.js',
                            'accounts.test.js', 'api_security.test.js',
-                           'browser_check.py', 'site_structure.py')
+                           'scr.test.js', 'browser_check.py', 'site_structure.py')
 ] + ['tools/build.py', 'tools/inline.py', 'tools/publish.py']
 
 
